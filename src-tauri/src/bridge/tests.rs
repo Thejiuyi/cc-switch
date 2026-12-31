@@ -1182,3 +1182,161 @@ async fn dsh_endpoints_enforce_scopes_isolation_and_emit_events() {
     drop(sse_stream);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn smoke_bridge_script_passes_against_live_rust_bridge() {
+    let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/smoke-bridge.mjs");
+    if !script_path.is_file() {
+        eprintln!(
+            "Skipping smoke-bridge test: script not found at {}",
+            script_path.display()
+        );
+        return;
+    }
+
+    let dsh_tmp = tempfile::tempdir().expect("dsh tempdir");
+    let root = dsh_tmp.path();
+    fs::create_dir_all(root.join("profiles/desktop/node_modules/billion-context")).unwrap();
+    fs::create_dir_all(root.join("profiles/acp")).unwrap();
+    fs::write(
+        root.join("profiles/desktop/package.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "dsh-profile-desktop",
+            "private": true,
+            "dependencies": {
+                "billion-context": "^0.2.0",
+                "dsh-whale-widget": "^0.5.0"
+            },
+            "dsh": {
+                "profile": {
+                    "bundles": [
+                        "@deepseek-ai/dsh-base",
+                        "@deepseek-ai/dsh-web-app",
+                        "@deepseek-ai/dsh-desktop-host",
+                        "billion-context",
+                        "dsh-whale-widget"
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("profiles/desktop/cordis.patch.yml"),
+        "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://desktop.example/v1\n        models: []\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("profiles/acp/package.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "dsh-profile-acp",
+            "private": true,
+            "dependencies": {},
+            "dsh": {
+                "profile": {
+                    "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("profiles/acp/cordis.patch.yml"),
+        "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://acp.example/v1\n        models: []\n",
+    )
+    .unwrap();
+
+    let h = TestHarness::start_with_dsh(
+        vec![BridgeScope::Read, BridgeScope::Switch, BridgeScope::Plugins],
+        root.to_path_buf(),
+    )
+    .await;
+
+    let claude_secret = "sk-ant-smoke-sentinel-4242";
+    let agy_secret = "AIzaSmokeSentinelKey9999";
+    let claude_provider = Provider::with_id(
+        "claude-smoke-tp".to_string(),
+        "Claude Smoke TP".to_string(),
+        json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": claude_secret,
+                "ANTHROPIC_BASE_URL": "https://example.invalid"
+            }
+        }),
+        None,
+    );
+    h.state
+        .db
+        .save_provider(&AppType::Claude, &claude_provider)
+        .expect("save claude smoke provider");
+    let agy_provider = Provider::with_id(
+        "agy-smoke-tp".to_string(),
+        "AGY Smoke TP".to_string(),
+        json!({
+            "gateway": {
+                "url": "https://example.invalid/agy",
+                "apiKey": agy_secret,
+                "wireProtocol": "genai"
+            }
+        }),
+        None,
+    );
+    h.state
+        .db
+        .save_provider(&AppType::Agy, &agy_provider)
+        .expect("save agy smoke provider");
+
+    #[cfg(windows)]
+    {
+        let acl_out = std::process::Command::new("icacls")
+            .arg(&h.discovery_path)
+            .output()
+            .expect("run icacls");
+        assert!(acl_out.status.success(), "icacls failed");
+        let acl_text = String::from_utf8_lossy(&acl_out.stdout);
+        println!("ICACLS:\n{acl_text}");
+        let lower = acl_text.to_ascii_lowercase();
+        assert!(
+            !lower.contains("everyone"),
+            "bridge.json ACL unexpectedly grants Everyone: {acl_text}"
+        );
+        assert!(
+            !lower.contains(r"builtin\users"),
+            "bridge.json ACL unexpectedly grants BUILTIN\\Users: {acl_text}"
+        );
+        assert!(
+            !lower.contains(r"nt authority\authenticated users"),
+            "bridge.json ACL unexpectedly grants Authenticated Users: {acl_text}"
+        );
+    }
+
+    let smoke_out = tokio::process::Command::new("node")
+        .arg(&script_path)
+        .arg("--discovery-path")
+        .arg(&h.discovery_path)
+        .output()
+        .await
+        .expect("run smoke-bridge.mjs");
+    let stdout = String::from_utf8_lossy(&smoke_out.stdout);
+    let stderr = String::from_utf8_lossy(&smoke_out.stderr);
+    println!("SMOKE_STDOUT:\n{stdout}");
+    if !stderr.is_empty() {
+        println!("SMOKE_STDERR:\n{stderr}");
+    }
+    assert!(
+        smoke_out.status.success(),
+        "smoke-bridge.mjs failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        smoke_out.status
+    );
+    assert!(
+        stdout.contains("Summary: 15 passed, 0 failed"),
+        "expected 15 passed, 0 failed; got:\n{stdout}"
+    );
+    assert!(!stdout.contains(claude_secret), "claude secret leaked");
+    assert!(!stdout.contains(agy_secret), "agy secret leaked");
+
+    h.stop().await;
+}
