@@ -213,6 +213,7 @@ pub fn sync_plugins(
 struct ProfileSnapshot {
     name: String,
     dir: PathBuf,
+    is_symlink: bool,
     read_only: bool,
     acp_capable: bool,
     bundles: Vec<String>,
@@ -264,17 +265,35 @@ pub fn manage_profile_in(
 
     match req.action.trim() {
         "create" => {
-            if name.eq_ignore_ascii_case(DESKTOP_PROFILE) {
-                return Err(DshIsolationError::ReadOnlyProfile(
-                    "Profile 'desktop' is managed by Electron and cannot be created or modified"
-                        .into(),
-                ));
+            if name.eq_ignore_ascii_case(DESKTOP_PROFILE) || is_embedding_profile(name) {
+                return Err(DshIsolationError::ReadOnlyProfile(format!(
+                    "Profile '{name}' is reserved and cannot be created or modified"
+                )));
+            }
+            let profiles_root = dsh_home.join("profiles");
+            fs::create_dir_all(&profiles_root).map_err(|err| {
+                DshIsolationError::Internal(format!("Failed to create profiles directory: {err}"))
+            })?;
+            if let Ok(meta) = fs::symlink_metadata(&profiles_root) {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(DshIsolationError::ReadOnlyProfile(
+                        "DSH profiles directory must not be a symlink or junction".into(),
+                    ));
+                }
             }
             let dir = profile_dir(dsh_home, name);
-            if dir.exists() {
-                return Err(DshIsolationError::InvalidRequest(format!(
-                    "DSH profile '{name}' already exists"
-                )));
+            match fs::symlink_metadata(&dir) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(DshIsolationError::InvalidRequest(format!(
+                        "DSH profile '{name}' already exists"
+                    )));
+                }
+                Err(err) => {
+                    return Err(DshIsolationError::Internal(format!(
+                        "Failed to inspect profile '{name}': {err}"
+                    )));
+                }
             }
 
             let patch_content = resolve_initial_patch(dsh_home, req.base_profile.as_deref())?;
@@ -290,13 +309,31 @@ pub fn manage_profile_in(
             });
             let package_bytes = format_json_pretty(&package_json)?;
 
-            fs::create_dir_all(&dir).map_err(|err| {
-                DshIsolationError::Internal(format!("Failed to create {}: {err}", dir.display()))
-            })?;
+            // Atomic exclusive directory creation: never delete a pre-existing or concurrently created profile.
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(DshIsolationError::InvalidRequest(format!(
+                        "DSH profile '{name}' already exists"
+                    )));
+                }
+                Err(err) => {
+                    return Err(DshIsolationError::Internal(format!(
+                        "Failed to create profile '{name}': {err}"
+                    )));
+                }
+            }
             let init_res = (|| {
-                write_locked_private(&dir.join("cordis.yml"), b"[]\n")?;
-                write_locked_private(&dir.join("package.json"), &package_bytes)?;
-                write_locked_private(&dir.join("cordis.patch.yml"), patch_content.as_bytes())
+                ensure_profile_dir_safe(dsh_home, name, &dir)?;
+                let cordis_path = dir.join("cordis.yml");
+                let pkg_path = dir.join("package.json");
+                let patch_path = dir.join("cordis.patch.yml");
+                ensure_profile_file_safe(dsh_home, &dir, &cordis_path)?;
+                ensure_profile_file_safe(dsh_home, &dir, &pkg_path)?;
+                ensure_profile_file_safe(dsh_home, &dir, &patch_path)?;
+                write_locked_private(&cordis_path, b"[]\n")?;
+                write_locked_private(&pkg_path, &package_bytes)?;
+                write_locked_private(&patch_path, patch_content.as_bytes())
             })();
             if let Err(err) = init_res {
                 let _ = fs::remove_dir_all(&dir);
@@ -305,11 +342,10 @@ pub fn manage_profile_in(
             list_profiles_in(dsh_home)
         }
         "switch" => {
-            if name.eq_ignore_ascii_case(DESKTOP_PROFILE) {
-                return Err(DshIsolationError::ReadOnlyProfile(
-                    "Profile 'desktop' is managed by Electron and cannot be selected as the active CLI profile"
-                        .into(),
-                ));
+            if name.eq_ignore_ascii_case(DESKTOP_PROFILE) || is_embedding_profile(name) {
+                return Err(DshIsolationError::ReadOnlyProfile(format!(
+                    "Profile '{name}' cannot be selected as the active CLI profile"
+                )));
             }
             let dir = profile_dir(dsh_home, name);
             if !is_initialized_profile_dir(&dir) {
@@ -325,15 +361,52 @@ pub fn manage_profile_in(
                 )));
             }
 
+            let marker_path = dsh_home.join(ACTIVE_PROFILE_FILE);
+            ensure_marker_path_safe(dsh_home, &marker_path)?;
             let marker = json!({ "active_profile": name });
             let bytes = format_json_pretty(&marker)?;
-            write_locked_private(&dsh_home.join(ACTIVE_PROFILE_FILE), &bytes)?;
+            let _guard = FileLock::acquire(&marker_path)?;
+            ensure_marker_path_safe(dsh_home, &marker_path)?;
+            atomic_write_private(&marker_path, &bytes)
+                .map_err(|err| DshIsolationError::Internal(err.to_string()))?;
             list_profiles_in(dsh_home)
         }
         other => Err(DshIsolationError::InvalidRequest(format!(
             "Unsupported DSH profile action '{other}'; expected 'create' or 'switch'"
         ))),
     }
+}
+
+fn ensure_divergence_valid_for_candidates(
+    snapshots: &[ProfileSnapshot],
+    divergence: &DivergenceReport,
+    candidates: &[(PathBuf, ProfileSnapshot, Vec<String>)],
+) -> Result<(), DshIsolationError> {
+    let applied_ids: BTreeSet<&str> = candidates
+        .iter()
+        .flat_map(|(_, _, ids)| ids.iter().map(String::as_str))
+        .collect();
+    for provider_id in &applied_ids {
+        if let Some(auth_node) = divergence.authoritative.get(*provider_id) {
+            if yaml_has_tagged(auth_node) {
+                return Err(DshIsolationError::InvalidRequest(format!(
+                    "Authoritative provider '{provider_id}' uses YAML tags (such as !!js); edit cordis.patch.yml directly"
+                )));
+            }
+        }
+        if let Some(auth_profile) = divergence.authoritative_sources.get(*provider_id) {
+            if let Some(source_snap) = snapshots.iter().find(|s| s.name == *auth_profile) {
+                if let Some(text) = &source_snap.patch_text {
+                    if slice_has_yaml_reference_tokens(text, auth_profile, "llm-pi-ai")? {
+                        return Err(DshIsolationError::InvalidRequest(format!(
+                            "Authoritative profile '{auth_profile}' uses YAML tags, anchors, or aliases for provider '{provider_id}'; edit cordis.patch.yml directly"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn align_profiles_in(
@@ -343,7 +416,6 @@ pub fn align_profiles_in(
     let snapshots = scan_profiles(dsh_home)?;
     let divergence = compute_divergence(&snapshots);
 
-    let aligned_providers: Vec<String> = divergence.authoritative.keys().cloned().collect();
     let mut skipped_read_only = Vec::new();
     let mut candidates: Vec<(PathBuf, ProfileSnapshot, Vec<String>)> = Vec::new();
 
@@ -365,45 +437,65 @@ pub fn align_profiles_in(
     // Acquire all target locks in deterministic canonical path order so partial mutations cannot occur.
     candidates.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
 
-    for (provider_id, auth_node) in &divergence.authoritative {
-        if yaml_has_tagged(auth_node) {
-            return Err(DshIsolationError::InvalidRequest(format!(
-                "Authoritative provider '{provider_id}' uses YAML tags (such as !!js); edit cordis.patch.yml directly"
-            )));
-        }
+    for (_, snap, _) in &candidates {
+        ensure_profile_dir_safe(dsh_home, &snap.name, &snap.dir)?;
+        let patch_path = snap.dir.join("cordis.patch.yml");
+        ensure_profile_file_safe(dsh_home, &snap.dir, &patch_path)?;
     }
-    for (provider_id, auth_profile) in &divergence.authoritative_sources {
-        if let Some(source_snap) = snapshots.iter().find(|s| s.name == *auth_profile) {
-            if let Some(text) = &source_snap.patch_text {
-                if slice_has_yaml_reference_tokens(text, "llm-pi-ai")? {
-                    return Err(DshIsolationError::InvalidRequest(format!(
-                        "Authoritative profile '{auth_profile}' uses YAML tags, anchors, or aliases for provider '{provider_id}'; edit cordis.patch.yml directly"
-                    )));
-                }
-            }
-        }
-    }
+    ensure_divergence_valid_for_candidates(&snapshots, &divergence, &candidates)?;
 
-    let _guards: Vec<FileLock> = if req.dry_run {
-        Vec::new()
+    let (active_snapshots, active_divergence, active_candidates, _guards) = if req.dry_run {
+        (snapshots, divergence, candidates, Vec::new())
     } else {
         let mut guards = Vec::with_capacity(candidates.len());
-        for (_, snap, _) in &candidates {
-            ensure_profile_dir_safe(dsh_home, &snap.name, &snap.dir)?;
+        let mut locked_keys = BTreeSet::new();
+        for (key, snap, _) in &candidates {
             let patch_path = snap.dir.join("cordis.patch.yml");
-            ensure_profile_file_safe(dsh_home, &snap.dir, &patch_path)?;
             guards.push(FileLock::acquire(&patch_path)?);
+            locked_keys.insert(key.clone());
         }
-        guards
+
+        // Re-read authoritative sources and targets under lock to eliminate TOCTOU staleness.
+        let locked_snapshots = scan_profiles(dsh_home)?;
+        let locked_div = compute_divergence(&locked_snapshots);
+        let mut locked_candidates = Vec::new();
+        skipped_read_only.clear();
+        for snap in &locked_snapshots {
+            let Some(diverged_ids) = locked_div.per_profile.get(&snap.name) else {
+                continue;
+            };
+            if diverged_ids.is_empty() {
+                continue;
+            }
+            if snap.read_only || is_embedding_profile(&snap.name) {
+                skipped_read_only.push(snap.name.clone());
+                continue;
+            }
+            let patch_path = snap.dir.join("cordis.patch.yml");
+            let key = canonical_identity(&patch_path);
+            if !locked_keys.contains(&key) {
+                return Err(DshIsolationError::LockBusy(
+                    "DSH profiles changed during alignment; retry shortly".into(),
+                ));
+            }
+            locked_candidates.push((key, snap.clone(), diverged_ids.clone()));
+        }
+        locked_candidates.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        ensure_divergence_valid_for_candidates(&locked_snapshots, &locked_div, &locked_candidates)?;
+        (locked_snapshots, locked_div, locked_candidates, guards)
     };
 
+    let aligned_providers: Vec<String> = active_divergence.authoritative.keys().cloned().collect();
+    let _ = &active_snapshots;
+
     // Plan every edit (and validate YAML/read-only state under lock) before writing any file.
-    let mut plan: Vec<(String, PathBuf, Vec<u8>, String)> = Vec::with_capacity(candidates.len());
-    for (_, snap, diverged_ids) in &candidates {
+    let mut plan: Vec<(String, PathBuf, Option<Vec<u8>>, String)> =
+        Vec::with_capacity(active_candidates.len());
+    for (_, snap, diverged_ids) in &active_candidates {
         let patch_path = snap.dir.join("cordis.patch.yml");
+        ensure_profile_dir_safe(dsh_home, &snap.name, &snap.dir)?;
+        ensure_profile_file_safe(dsh_home, &snap.dir, &patch_path)?;
         if !req.dry_run {
-            ensure_profile_dir_safe(dsh_home, &snap.name, &snap.dir)?;
-            ensure_profile_file_safe(dsh_home, &snap.dir, &patch_path)?;
             let pkg = read_profile_package(&snap.dir)?;
             if is_electron_managed(&snap.name, &pkg.bundles) {
                 return Err(DshIsolationError::ReadOnlyProfile(format!(
@@ -412,7 +504,16 @@ pub fn align_profiles_in(
                 )));
             }
         }
-        let original_bytes = fs::read(&patch_path).unwrap_or_default();
+        let original_bytes = match fs::read(&patch_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(DshIsolationError::Internal(format!(
+                    "Failed to read {}/cordis.patch.yml: {err}",
+                    snap.name
+                )));
+            }
+        };
         let current_text = read_text(&patch_path)?;
         let mut entry = provider_entry(&current_text, &snap.name)?;
         {
@@ -425,7 +526,7 @@ pub fn align_profiles_in(
                     ))
                 })?;
             for provider_id in diverged_ids {
-                if let Some(auth_node) = divergence.authoritative.get(provider_id) {
+                if let Some(auth_node) = active_divergence.authoritative.get(provider_id) {
                     providers.insert(Yaml::from(provider_id.as_str()), auth_node.clone());
                 }
             }
@@ -445,11 +546,18 @@ pub fn align_profiles_in(
         });
     }
 
-    let mut written: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut written: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     for (_, patch_path, original_bytes, next_text) in plan {
         if let Err(err) = atomic_write_private(&patch_path, next_text.as_bytes()) {
             for (prev_path, prev_bytes) in written.into_iter().rev() {
-                let _ = atomic_write_private(&prev_path, &prev_bytes);
+                match prev_bytes {
+                    Some(bytes) => {
+                        let _ = atomic_write_private(&prev_path, &bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&prev_path);
+                    }
+                }
             }
             return Err(DshIsolationError::Internal(err.to_string()));
         }
@@ -637,8 +745,23 @@ pub fn sync_plugins_in(
     let deps = ensure_object_field(&mut doc, "dependencies")?;
     let mut added = Vec::new();
     for (id, spec) in &to_add {
+        if locked_bundles.iter().any(|item| item == id) {
+            if !skipped.contains(id) {
+                skipped.push(id.clone());
+            }
+            continue;
+        }
         deps.insert(id.clone(), JsonValue::String(spec.clone()));
         added.push(id.clone());
+    }
+
+    if added.is_empty() {
+        return Ok(DshPluginSyncResponse {
+            profile: target.to_owned(),
+            added,
+            removed: Vec::new(),
+            skipped,
+        });
     }
 
     let bundles = ensure_bundles_array(&mut doc)?;
@@ -723,26 +846,90 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walk up to the deepest existing ancestor, canonicalize it, and re-append
+/// remaining components while preserving original case and `OsString` encoding.
+fn resolve_preserving_case(path: &Path) -> PathBuf {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut out = canon;
+            for part in missing.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) if parent != cursor => {
+                missing.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn canonical_identity_from_str(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned()
+        };
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(raw)
+    }
+}
+
 fn canonical_identity(path: &Path) -> PathBuf {
-    let resolved = match fs::canonicalize(path) {
-        Ok(canon) => canon,
-        Err(_) => match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => fs::canonicalize(parent)
-                .unwrap_or_else(|_| parent.to_path_buf())
-                .join(name),
-            _ => path.to_path_buf(),
-        },
-    };
+    let resolved = resolve_preserving_case(path);
     #[cfg(windows)]
     {
         let raw = resolved.to_string_lossy();
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        PathBuf::from(stripped.to_ascii_lowercase())
+        canonical_identity_from_str(&raw)
     }
     #[cfg(not(windows))]
     {
         resolved
     }
+}
+
+fn ensure_marker_path_safe(dsh_home: &Path, marker_path: &Path) -> Result<(), DshIsolationError> {
+    if let Ok(meta) = fs::symlink_metadata(marker_path) {
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(DshIsolationError::ReadOnlyProfile(
+                "Refusing to write active DSH profile marker through a symlink or non-file".into(),
+            ));
+        }
+    }
+    let home_id = canonical_identity(dsh_home);
+    let desktop_id = canonical_identity(&profile_dir(dsh_home, DESKTOP_PROFILE));
+    let marker_id = canonical_identity(marker_path);
+    if marker_id.parent() != Some(home_id.as_path()) || marker_id.starts_with(&desktop_id) {
+        return Err(DshIsolationError::ReadOnlyProfile(
+            "Active DSH profile marker escapes DSH home directory".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_profile_dir_safe(
@@ -751,7 +938,7 @@ fn ensure_profile_dir_safe(
     dir: &Path,
 ) -> Result<(), DshIsolationError> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(DshIsolationError::ReadOnlyProfile(format!(
                 "Profile directory '{name}' must not be a symlink or junction"
             )));
@@ -779,7 +966,7 @@ fn ensure_profile_file_safe(
     file_path: &Path,
 ) -> Result<(), DshIsolationError> {
     if let Ok(meta) = fs::symlink_metadata(file_path) {
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             return Err(DshIsolationError::ReadOnlyProfile(format!(
                 "Refusing to modify symlinked profile file '{}'",
                 file_path.file_name().unwrap_or_default().to_string_lossy()
@@ -885,19 +1072,58 @@ fn validate_plugin_id(id: &str) -> Result<(), DshIsolationError> {
 }
 
 fn validate_registry_dep_spec(spec: &str) -> bool {
-    if spec.is_empty() || spec.len() > MAX_DEP_SPEC_LEN || spec.starts_with('-') {
+    if spec.is_empty() || spec.len() > MAX_DEP_SPEC_LEN || spec.trim() != spec {
         return false;
     }
     if spec.contains("..") {
         return false;
     }
-    spec.bytes().all(|b| {
+    if !spec.bytes().all(|b| {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
                 b'.' | b'_' | b'-' | b'+' | b'^' | b'~' | b'<' | b'>' | b'=' | b'*' | b'|' | b' '
             )
-    })
+    }) {
+        return false;
+    }
+    // Any '|' must appear as an exact '||' operator.
+    let bytes = spec.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            if i + 1 >= bytes.len() || bytes[i + 1] != b'|' {
+                return false;
+            }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'|' {
+                return false;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    // Reject flag-like tokens starting with '-', allowing standalone '-' only between version tokens.
+    let tokens: Vec<&str> = spec.split(' ').filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    for (idx, token) in tokens.iter().enumerate() {
+        if *token == "-" {
+            let valid_range = idx > 0
+                && idx + 1 < tokens.len()
+                && tokens[idx - 1] != "-"
+                && tokens[idx + 1] != "-"
+                && tokens[idx - 1] != "||"
+                && tokens[idx + 1] != "||";
+            if !valid_range {
+                return false;
+            }
+        } else if token.starts_with('-') {
+            return false;
+        }
+    }
+    true
 }
 
 fn resolve_safe_sync_spec(
@@ -931,10 +1157,10 @@ fn is_electron_managed(name: &str, bundles: &[String]) -> bool {
 }
 
 fn ensure_target_writable(dsh_home: &Path, target: &str) -> Result<PathBuf, DshIsolationError> {
-    if target.eq_ignore_ascii_case(DESKTOP_PROFILE) {
-        return Err(DshIsolationError::ReadOnlyProfile(
-            "Profile 'desktop' is managed by Electron and is read-only".into(),
-        ));
+    if target.eq_ignore_ascii_case(DESKTOP_PROFILE) || is_embedding_profile(target) {
+        return Err(DshIsolationError::ReadOnlyProfile(format!(
+            "Profile '{target}' is read-only and cannot be modified"
+        )));
     }
     let dir = profile_dir(dsh_home, target);
     ensure_profile_dir_safe(dsh_home, target, &dir)?;
@@ -984,7 +1210,7 @@ fn scan_profiles(dsh_home: &Path) -> Result<Vec<ProfileSnapshot>, DshIsolationEr
         let identity = canonical_identity(&dir);
         let pkg = read_profile_package(&dir)?;
         let is_symlink = fs::symlink_metadata(&dir)
-            .map(|m| m.file_type().is_symlink())
+            .map(|m| is_symlink_or_reparse(&m))
             .unwrap_or(false);
         let read_only = is_electron_managed(&name, &pkg.bundles) || is_symlink;
         let acp_capable = pkg.bundles.iter().any(|b| b.eq_ignore_ascii_case(ACP_APP_BUNDLE));
@@ -999,6 +1225,7 @@ fn scan_profiles(dsh_home: &Path) -> Result<Vec<ProfileSnapshot>, DshIsolationEr
         let snap = ProfileSnapshot {
             name,
             dir,
+            is_symlink,
             read_only,
             acp_capable,
             bundles: pkg.bundles,
@@ -1006,10 +1233,14 @@ fn scan_profiles(dsh_home: &Path) -> Result<Vec<ProfileSnapshot>, DshIsolationEr
             providers,
         };
         if let Some(existing) = by_identity.get(&identity) {
-            let replace = (snap.read_only && !existing.read_only)
-                || (snap.name.eq_ignore_ascii_case(DESKTOP_PROFILE)
-                    && !existing.name.eq_ignore_ascii_case(DESKTOP_PROFILE));
-            if replace {
+            let rank = |s: &ProfileSnapshot| {
+                (
+                    s.name.eq_ignore_ascii_case(DESKTOP_PROFILE),
+                    !s.is_symlink,
+                    s.read_only,
+                )
+            };
+            if rank(&snap) > rank(existing) {
                 by_identity.insert(identity, snap);
             }
         } else {
@@ -1027,6 +1258,7 @@ fn resolve_active_profile(dsh_home: &Path, snapshots: &[ProfileSnapshot]) -> Str
         if let Ok(value) = serde_json::from_str::<JsonValue>(&text) {
             if let Some(active) = value.get("active_profile").and_then(JsonValue::as_str) {
                 if validate_profile_name(active).is_ok()
+                    && !is_embedding_profile(active)
                     && snapshots
                         .iter()
                         .any(|snap| snap.name == active && !snap.read_only)
@@ -1036,26 +1268,43 @@ fn resolve_active_profile(dsh_home: &Path, snapshots: &[ProfileSnapshot]) -> Str
             }
         }
     }
-    if snapshots.iter().any(|snap| snap.name == ACP_PROFILE) {
+    if snapshots
+        .iter()
+        .any(|snap| snap.name == ACP_PROFILE && !snap.read_only)
+    {
         ACP_PROFILE.to_owned()
     } else {
         WEB_PROFILE.to_owned()
     }
 }
 
+fn ensure_read_path_within(root: &Path, target: &Path, label: &str) -> Result<(), DshIsolationError> {
+    let root_id = canonical_identity(root);
+    let target_id = canonical_identity(target);
+    if !target_id.starts_with(&root_id) {
+        return Err(DshIsolationError::ReadOnlyProfile(format!(
+            "Refusing to read {label} outside its DSH profile directory"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_initial_patch(
     dsh_home: &Path,
     base_profile: Option<&str>,
 ) -> Result<String, DshIsolationError> {
+    let profiles_root = dsh_home.join("profiles");
     if let Some(base) = base_profile.map(str::trim).filter(|s| !s.is_empty()) {
         validate_profile_name(base)?;
         let base_dir = profile_dir(dsh_home, base);
+        ensure_read_path_within(&profiles_root, &base_dir, &format!("profile '{base}'"))?;
         if !is_initialized_profile_dir(&base_dir) {
             return Err(DshIsolationError::InvalidRequest(format!(
                 "Base DSH profile '{base}' does not exist"
             )));
         }
         let base_patch = base_dir.join("cordis.patch.yml");
+        ensure_read_path_within(&base_dir, &base_patch, &format!("{base}/cordis.patch.yml"))?;
         return if base_patch.is_file() {
             read_text(&base_patch)
         } else {
@@ -1063,7 +1312,19 @@ fn resolve_initial_patch(
         };
     }
     for fallback in [ACP_PROFILE, WEB_PROFILE] {
-        let patch = profile_dir(dsh_home, fallback).join("cordis.patch.yml");
+        let base_dir = profile_dir(dsh_home, fallback);
+        if !is_initialized_profile_dir(&base_dir) {
+            continue;
+        }
+        if ensure_read_path_within(&profiles_root, &base_dir, fallback).is_err() {
+            continue;
+        }
+        let patch = base_dir.join("cordis.patch.yml");
+        if ensure_read_path_within(&base_dir, &patch, &format!("{fallback}/cordis.patch.yml"))
+            .is_err()
+        {
+            continue;
+        }
         if patch.is_file() {
             return read_text(&patch);
         }
@@ -1072,24 +1333,28 @@ fn resolve_initial_patch(
 }
 
 fn compute_divergence(snapshots: &[ProfileSnapshot]) -> DivergenceReport {
+    let eligible: Vec<&ProfileSnapshot> = snapshots
+        .iter()
+        .filter(|s| !is_embedding_profile(&s.name))
+        .collect();
     // Determine precedence order: web -> desktop -> acp -> remaining sorted names.
-    let mut ordered_indices: Vec<usize> = Vec::with_capacity(snapshots.len());
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(eligible.len());
     for preferred in AUTHORITATIVE_ORDER {
-        if let Some(idx) = snapshots.iter().position(|s| s.name == preferred) {
+        if let Some(idx) = eligible.iter().position(|s| s.name == preferred) {
             ordered_indices.push(idx);
         }
     }
-    for (idx, snap) in snapshots.iter().enumerate() {
+    for (idx, snap) in eligible.iter().enumerate() {
         if !AUTHORITATIVE_ORDER.contains(&snap.name.as_str()) {
             ordered_indices.push(idx);
         }
     }
 
-    // Collect every provider key present in at least one profile, along with the
+    // Collect every provider key present in at least one eligible profile, along with the
     // authoritative raw YAML value from the highest-precedence profile that defines it.
     let mut auth_by_key: IndexMap<String, (String, Yaml, Yaml)> = IndexMap::new();
     for &idx in &ordered_indices {
-        let snap = &snapshots[idx];
+        let snap = eligible[idx];
         if snap.patch_text.is_none() {
             continue;
         }
@@ -1112,7 +1377,7 @@ fn compute_divergence(snapshots: &[ProfileSnapshot]) -> DivergenceReport {
 
     for (provider_id, (source_name, raw_auth, canon_auth)) in auth_by_key {
         let mut diverged_here = false;
-        for snap in snapshots {
+        for snap in &eligible {
             if let Some(copy) = snap.providers.get(&provider_id) {
                 if canonicalize_provider_yaml(copy) != canon_auth {
                     diverged_here = true;
@@ -1239,8 +1504,22 @@ fn yaml_sort_key(value: &Yaml) -> String {
 // Plugin package.json helpers
 // ---------------------------------------------------------------------------
 
+fn relative_profile_file_label(path: &Path) -> String {
+    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    if let Some(profile) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        format!("{profile}/{file}")
+    } else {
+        file.to_owned()
+    }
+}
+
 fn read_profile_package(dir: &Path) -> Result<ParsedPackage, DshIsolationError> {
     let path = dir.join("package.json");
+    let label = relative_profile_file_label(&path);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1248,13 +1527,12 @@ fn read_profile_package(dir: &Path) -> Result<ParsedPackage, DshIsolationError> 
         }
         Err(err) => {
             return Err(DshIsolationError::Internal(format!(
-                "Failed to read {}: {err}",
-                path.display()
+                "Failed to read {label}: {err}"
             )));
         }
     };
     let value: JsonValue = serde_json::from_str(&text).map_err(|err| {
-        DshIsolationError::InvalidRequest(format!("Invalid JSON in {}: {err}", path.display()))
+        DshIsolationError::InvalidRequest(format!("Invalid JSON in {label}: {err}"))
     })?;
 
     let mut dependencies = IndexMap::new();
@@ -1288,9 +1566,15 @@ fn desktop_node_module_dir(desktop_dir: &Path, pkg_id: &str) -> Option<PathBuf> 
     if validate_plugin_id(pkg_id).is_err() {
         return None;
     }
-    let mut path = desktop_dir.join("node_modules");
+    let nm_root = desktop_dir.join("node_modules");
+    let mut path = nm_root.clone();
     for segment in pkg_id.split('/') {
         path.push(segment);
+    }
+    let root_id = canonical_identity(&nm_root);
+    let target_id = canonical_identity(&path);
+    if !target_id.starts_with(&root_id) {
+        return None;
     }
     Some(path)
 }
@@ -1299,12 +1583,23 @@ fn ui_only_reason(desktop_dir: &Path, pkg_id: &str) -> Option<String> {
     if is_ui_only_denylisted(pkg_id) {
         return Some("Known desktop UI-only plugin".to_owned());
     }
-    let pkg_json = desktop_node_module_dir(desktop_dir, pkg_id)?.join("package.json");
-    if !pkg_json.exists() {
-        return None;
+    let nm_root = desktop_dir.join("node_modules");
+    let module_dir = desktop_node_module_dir(desktop_dir, pkg_id)?;
+    let pkg_json = module_dir.join("package.json");
+    if !canonical_identity(&pkg_json).starts_with(canonical_identity(&nm_root)) {
+        return Some("Installed plugin package.json escapes desktop/node_modules".to_owned());
+    }
+    match fs::symlink_metadata(&pkg_json) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some("Installed plugin package.json is unreadable".to_owned()),
+        Ok(meta) if is_symlink_or_reparse(&meta) => {
+            // Symlink must stay contained inside desktop/node_modules (checked above).
+        }
+        Ok(_) => {}
     }
     let text = match fs::read_to_string(&pkg_json) {
         Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some("Installed plugin package.json is unreadable".to_owned()),
     };
     let value: JsonValue = match serde_json::from_str(&text) {
@@ -1358,18 +1653,15 @@ fn ui_only_reason(desktop_dir: &Path, pkg_id: &str) -> Option<String> {
 }
 
 fn load_or_init_package_doc(path: &Path, profile: &str) -> Result<JsonValue, DshIsolationError> {
+    let label = relative_profile_file_label(path);
     match fs::read_to_string(path) {
         Ok(text) => {
             let value: JsonValue = serde_json::from_str(&text).map_err(|err| {
-                DshIsolationError::InvalidRequest(format!(
-                    "Invalid JSON in {}: {err}",
-                    path.display()
-                ))
+                DshIsolationError::InvalidRequest(format!("Invalid JSON in {label}: {err}"))
             })?;
             if !value.is_object() {
                 return Err(DshIsolationError::InvalidRequest(format!(
-                    "Expected JSON object in {}",
-                    path.display()
+                    "Expected JSON object in {label}"
                 )));
             }
             Ok(value)
@@ -1385,8 +1677,7 @@ fn load_or_init_package_doc(path: &Path, profile: &str) -> Result<JsonValue, Dsh
             }
         })),
         Err(err) => Err(DshIsolationError::Internal(format!(
-            "Failed to read {}: {err}",
-            path.display()
+            "Failed to read {label}: {err}"
         ))),
     }
 }
@@ -1445,7 +1736,7 @@ fn read_text(path: &Path) -> Result<String, DshIsolationError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(err) => Err(DshIsolationError::Internal(format!(
             "Failed to read {}: {err}",
-            path.display()
+            relative_profile_file_label(path)
         ))),
     }
 }
@@ -1510,8 +1801,12 @@ fn read_providers_map(text: &str, profile: &str) -> Result<IndexMap<String, Yaml
     Ok(out)
 }
 
-fn slice_has_yaml_reference_tokens(text: &str, id: &str) -> Result<bool, DshIsolationError> {
-    let parsed = entries(text, id)?;
+fn slice_has_yaml_reference_tokens(
+    text: &str,
+    profile: &str,
+    id: &str,
+) -> Result<bool, DshIsolationError> {
+    let parsed = entries(text, profile)?;
     let matching: Vec<_> = parsed
         .iter()
         .enumerate()
@@ -1669,10 +1964,17 @@ impl FileLock {
                 ))
             })?;
         }
-        let target = canonical_identity(path);
+        let target = resolve_preserving_case(path);
         let mut lock_os = target.into_os_string();
         lock_os.push(".lock");
         let lock = PathBuf::from(lock_os);
+        if let Ok(meta) = fs::symlink_metadata(&lock) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(DshIsolationError::ReadOnlyProfile(
+                    "Refusing to use symlinked lock file".into(),
+                ));
+            }
+        }
         match Self::create(&lock) {
             Ok(guard) => Ok(guard),
             Err(DshIsolationError::LockBusy(_)) if clear_stale_lock(&lock) => Self::create(&lock),
@@ -1712,11 +2014,19 @@ impl Drop for FileLock {
 }
 
 fn clear_stale_lock(lock: &Path) -> bool {
-    let Ok(before_meta) = fs::metadata(lock) else {
+    let Ok(before_meta) = fs::symlink_metadata(lock) else {
         return false;
     };
+    if is_symlink_or_reparse(&before_meta) || !before_meta.is_file() {
+        return false;
+    }
     let before_modified = before_meta.modified().ok();
     let before_len = before_meta.len();
+    #[cfg(unix)]
+    let before_id = {
+        use std::os::unix::fs::MetadataExt;
+        (before_meta.dev(), before_meta.ino())
+    };
     let before_text = fs::read_to_string(lock).ok();
     let owner_gone = before_text
         .as_deref()
@@ -1729,9 +2039,19 @@ fn clear_stale_lock(lock: &Path) -> bool {
         return false;
     }
     // Re-check identity/content immediately before unlinking to minimize TOCTOU races.
-    let Ok(after_meta) = fs::metadata(lock) else {
+    let Ok(after_meta) = fs::symlink_metadata(lock) else {
         return false;
     };
+    if is_symlink_or_reparse(&after_meta) || !after_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (after_meta.dev(), after_meta.ino()) != before_id {
+            return false;
+        }
+    }
     if after_meta.modified().ok() != before_modified
         || after_meta.len() != before_len
         || fs::read_to_string(lock).ok() != before_text
@@ -2506,5 +2826,157 @@ mod tests {
             .collect();
         assert!(after_map["acp"].diverged_providers.is_empty());
         assert_eq!(after_map["desktop"].diverged_providers, vec!["drift"]);
+    }
+
+    #[test]
+    fn round2_unc_identity_registry_spec_embedding_and_exclusive_create() {
+        // H1: Windows UNC/WSL prefix stripping preserves leading \\ instead of turning into unc\...
+        #[cfg(windows)]
+        {
+            let unc_id =
+                canonical_identity_from_str(r"\\?\UNC\wsl.localhost\Ubuntu\home\u\.dsh\profiles");
+            assert_eq!(
+                unc_id,
+                PathBuf::from(r"\\wsl.localhost\ubuntu\home\u\.dsh\profiles")
+            );
+            let drive_id = canonical_identity_from_str(r"\\?\F:\Paeso\Test");
+            assert_eq!(drive_id, PathBuf::from(r"f:\paeso\test"));
+        }
+
+        // M3: iterative ancestor walk resolves existing ancestor even when nested dirs don't exist yet.
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let deep = root.join("profiles/missing-a/missing-b/cordis.patch.yml");
+        let deep_id = canonical_identity(&deep);
+        assert!(deep_id.starts_with(canonical_identity(root)));
+
+        // M2: stricter validate_registry_dep_spec.
+        for bad in [
+            "",
+            "   ",
+            " ^1.2.3",
+            "^1.2.3 ",
+            " --registry=evil",
+            "--registry=evil",
+            "-x",
+            "-",
+            "1.0.0 -",
+            "- 2.0.0",
+            "^1.0.0 | ^2.0.0",
+            "^1.0.0 ||| ^2.0.0",
+        ] {
+            assert!(!validate_registry_dep_spec(bad), "should reject spec '{bad}'");
+        }
+        for good in [
+            "^1.2.3",
+            "~1.2.0",
+            ">=1.0.0 <2.0.0",
+            "1.0.0 - 2.0.0",
+            "^1.0.0 || ^2.0.0",
+        ] {
+            assert!(validate_registry_dep_spec(good), "should accept spec '{good}'");
+        }
+
+        // C1: create rejects an existing directory without deleting its contents.
+        let existing_dir = root.join("profiles/keep-me");
+        let sentinel = existing_dir.join("sentinel.txt");
+        write_file(&sentinel, "do-not-delete");
+        assert!(matches!(
+            manage_profile_in(
+                root,
+                DshProfileActionRequest {
+                    action: "create".into(),
+                    name: "keep-me".into(),
+                    base_profile: None,
+                },
+            ),
+            Err(DshIsolationError::InvalidRequest(_))
+        ));
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
+
+        // M4: EMBEDDING_PROFILES (sdk, sdk-minimal) excluded from divergence and blocked on switch/create/write.
+        write_file(
+            &root.join("profiles/web/cordis.patch.yml"),
+            "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://web.example/v1\n        models: []\n",
+        );
+        write_file(
+            &root.join("profiles/sdk/cordis.patch.yml"),
+            "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://sdk.example/v1\n        models: []\n",
+        );
+        write_file(
+            &root.join("profiles/sdk/package.json"),
+            r#"{"name":"dsh-profile-sdk","dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}"#,
+        );
+        write_file(
+            &root.join("profiles/sdk-minimal/package.json"),
+            r#"{"name":"dsh-profile-sdk-minimal","dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}"#,
+        );
+        let listed = list_profiles_in(root).unwrap();
+        assert!(!listed.diverged, "sdk divergence must be ignored");
+        for emb in EMBEDDING_PROFILES {
+            assert!(matches!(
+                manage_profile_in(
+                    root,
+                    DshProfileActionRequest {
+                        action: "switch".into(),
+                        name: emb.into(),
+                        base_profile: None,
+                    },
+                ),
+                Err(DshIsolationError::ReadOnlyProfile(_))
+            ));
+            assert!(matches!(
+                ensure_target_writable(root, emb),
+                Err(DshIsolationError::ReadOnlyProfile(_))
+            ));
+        }
+
+        // M1: symlink shadowing test (skip OS symlink call gracefully if Windows lacks privilege 1314).
+        let acp_dir = root.join("profiles/acp");
+        write_file(
+            &acp_dir.join("package.json"),
+            r#"{"name":"dsh-profile-acp","dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-acp-app"]}}}"#,
+        );
+        let alias_dir = root.join("profiles/aaa");
+        let symlink_res = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&acp_dir, &alias_dir)
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&acp_dir, &alias_dir)
+            }
+        };
+        match symlink_res {
+            Ok(()) => {
+                let scanned = list_profiles_in(root).unwrap();
+                assert!(
+                    scanned.profiles.iter().any(|p| p.name == "acp" && !p.read_only),
+                    "real acp must win over symlink aaa"
+                );
+                assert!(
+                    !scanned.profiles.iter().any(|p| p.name == "aaa"),
+                    "symlink aaa must not shadow real acp"
+                );
+            }
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                // Developer Mode disabled on Windows; marker/containment helpers still tested directly.
+            }
+            Err(err) => panic!("unexpected symlink_dir error: {err}"),
+        }
+
+        // C1: marker containment check rejects paths outside dsh_home or inside desktop.
+        assert!(ensure_marker_path_safe(root, &root.join("profiles/desktop/package.json")).is_err());
+        assert!(ensure_marker_path_safe(root, &root.join(ACTIVE_PROFILE_FILE)).is_ok());
+
+        // M5: dry-run reports changes cleanly and leaves existing files unchanged.
+        write_file(
+            &root.join("profiles/acp/cordis.patch.yml"),
+            "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://acp.example/v1\n        models: []\n",
+        );
+        let dry = align_profiles_in(root, DshAlignRequest { dry_run: true }).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.updated_profiles, vec!["acp"]);
     }
 }
