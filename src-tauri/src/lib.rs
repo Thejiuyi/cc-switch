@@ -22,6 +22,7 @@ mod database;
 mod deeplink;
 mod desktop_app;
 mod dsh_config;
+pub mod dsh_plugins;
 mod error;
 #[cfg(test)]
 mod frontend_parity_tests;
@@ -1952,6 +1953,11 @@ pub fn run() {
             commands::dsh_account_login_start,
             commands::dsh_account_login_poll,
             commands::dsh_account_login_cancel,
+            commands::dsh_list_profiles,
+            commands::dsh_manage_profile,
+            commands::dsh_align_profiles,
+            commands::dsh_list_plugins,
+            commands::dsh_sync_plugins,
             commands::kimi_oauth_start,
             commands::kimi_oauth_poll,
             commands::kimi_oauth_cancel,
