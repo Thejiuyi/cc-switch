@@ -216,6 +216,15 @@ pub(crate) fn switch(
     accounts: Option<&AgyAccountManager>,
     id: &str,
 ) -> Result<SwitchResult, AppError> {
+    switch_with_policy(state, accounts, id, true)
+}
+
+fn switch_with_policy(
+    state: &AppState,
+    accounts: Option<&AgyAccountManager>,
+    id: &str,
+    allow_proxy_route: bool,
+) -> Result<SwitchResult, AppError> {
     let app = AppType::Agy;
     let target = state
         .db
@@ -226,6 +235,20 @@ pub(crate) fn switch(
     // （不可重入，不能再拿），补完上一次没做完的写入之后再读模式（同 `ProviderService::switch`）。
     crate::mode::controller::settle_locked(state, &app)?;
     if crate::mode::current::is_proxy(&app) {
+        if !allow_proxy_route {
+            if is_official(&target) {
+                return Err(AppError::localized(
+                    "switch.official_blocked_by_proxy",
+                    "路由模式下不能切换到 Antigravity 官方账号，请先退出路由模式。",
+                    "Official account cannot be switched while in route/stack mode.",
+                ));
+            }
+            return Err(AppError::localized(
+                "switch.mode_conflict",
+                "Antigravity 已进入路由/聚合模式，拒绝静默改为路由切换。",
+                "App entered route/stack mode during switch preparation.",
+            ));
+        }
         return switch_route(state, &target);
     }
     if let Some(accounts) = accounts {
@@ -288,7 +311,26 @@ pub(crate) fn switch_with_login(
 ) -> Result<SwitchResult, AppError> {
     crate::scope::require_enabled(&AppType::Agy)?;
     let _guard = lock_native_provider_operations(state, &AppType::Agy);
-    switch(state, Some(accounts), id)
+    switch_with_policy(state, Some(accounts), id, true)
+}
+
+/// Strict direct-only switch for Antigravity used by Local Bridge API:
+/// rejects with `switch.mode_conflict` / `switch.official_blocked_by_proxy`
+/// if proxy mode was entered while awaiting `switch.prepare`.
+pub(crate) fn switch_direct_with_login(
+    state: &AppState,
+    accounts: &AgyAccountManager,
+    id: &str,
+) -> Result<SwitchResult, AppError> {
+    crate::scope::require_enabled(&AppType::Agy)?;
+    let _guard = lock_native_provider_operations(state, &AppType::Agy);
+    switch_with_policy(state, Some(accounts), id, false)
+}
+
+pub(crate) fn switch_direct_only(state: &AppState, id: &str) -> Result<SwitchResult, AppError> {
+    crate::scope::require_enabled(&AppType::Agy)?;
+    let _guard = lock_native_provider_operations(state, &AppType::Agy);
+    switch_with_policy(state, None, id, false)
 }
 
 /// 授权中心切号时，同步切到目标账号对应的官方卡并退掉可能开着的第三方网关；

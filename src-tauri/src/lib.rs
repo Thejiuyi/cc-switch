@@ -5,6 +5,7 @@ mod app_config;
 mod app_store;
 mod app_update;
 mod auto_launch;
+pub mod bridge;
 mod claude_desktop_config;
 mod claude_mcp;
 mod claude_plugin;
@@ -1221,6 +1222,24 @@ pub fn run() {
                 app.manage(commands::AgyAccountState(Arc::new(manager)));
             }
 
+            // Local Bridge API v1 (opt-in, disabled by default, binds 127.0.0.1:0)
+            {
+                let bridge = Arc::new(crate::bridge::BridgeService::new(
+                    app.state::<AppState>().inner().clone(),
+                    Some(app.state::<commands::AgyAccountState>().0.clone()),
+                ));
+                app.manage(commands::BridgeServiceState(Arc::clone(&bridge)));
+                let cfg = crate::settings::get_local_bridge_config();
+                if cfg.enabled {
+                    let bridge_for_start = Arc::clone(&bridge);
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = bridge_for_start.start(cfg).await {
+                            log::warn!("[LocalBridge] failed to start: {e}");
+                        }
+                    });
+                }
+            }
+
             // WorkBuddy 官方账号（授权中心收录、切换桌面端登录的快照）
             {
                 use crate::services::workbuddy_account::WorkBuddyAccountManager;
@@ -1761,6 +1780,9 @@ pub fn run() {
             commands::update_global_proxy_config,
             commands::get_proxy_client_host,
             commands::set_proxy_client_host,
+            commands::get_local_bridge_config,
+            commands::set_local_bridge_config,
+            commands::get_local_bridge_status,
             commands::get_proxy_config_for_app,
             commands::update_proxy_config_for_app,
             commands::get_pricing_model_source,
@@ -2081,6 +2103,10 @@ pub fn run() {
 /// 把接上代理的客户端都指回直连（模式和代理路由保留，下次启动再接上），再停止代理。
 /// 客户端不能一直指着代理：开机自启默认关闭，CC Switch 一关客户端就连不上了。
 pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
+    // 停掉 Local Bridge API 并清理 bridge.json
+    if let Some(bridge) = app_handle.try_state::<commands::BridgeServiceState>() {
+        bridge.0.stop().await;
+    }
     // 「添加账号」登到一半就退出：写回被临时清空的 agy 登录
     if let Some(agy) = app_handle.try_state::<commands::AgyAccountState>() {
         agy.0.abandon_pending_logins().await;

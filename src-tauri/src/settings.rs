@@ -565,6 +565,10 @@ pub struct AppSettings {
     /// 有聚合模式的应用（能力表 `stack`）：它们的开关换成 Stack 模式开关，其余应用仍显示路由开关。
     #[serde(default)]
     pub enable_stack_mode: bool,
+    /// Opt-in Local Bridge API (`v1`) configuration. Only written via
+    /// [`set_local_bridge_config`]; ignored by full frontend settings saves.
+    #[serde(default)]
+    pub local_bridge: crate::bridge::BridgeConfig,
     /// User has confirmed the local proxy first-run notice
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_confirmed: Option<bool>,
@@ -903,6 +907,7 @@ impl Default for AppSettings {
             lightweight_mode: false,
             enable_local_proxy: false,
             enable_stack_mode: false,
+            local_bridge: crate::bridge::BridgeConfig::default(),
             proxy_confirmed: None,
             usage_confirmed: None,
             usage_dashboard_refresh_interval_ms: None,
@@ -1492,6 +1497,7 @@ fn update_settings_inner(
         // 启用名单和功能名单同理：只经 [`set_app_managed`] / [`set_feature_enabled`] 改，这期间也可能变了。
         new_settings.managed_apps = guard.managed_apps.clone();
         new_settings.disabled_features = guard.disabled_features.clone();
+        new_settings.local_bridge = guard.local_bridge.clone();
     }
     new_settings.preferred_cli_paths = guard.preferred_cli_paths.clone();
     new_settings.disabled_cli_paths = guard.disabled_cli_paths.clone();
@@ -1795,6 +1801,16 @@ pub fn set_proxy_client_host(host: &str) -> Result<(), AppError> {
     let host = host.trim();
     mutate_settings(|settings| {
         settings.proxy_client_host = (!host.is_empty()).then(|| host.to_string());
+    })
+}
+
+pub fn get_local_bridge_config() -> crate::bridge::BridgeConfig {
+    get_settings().local_bridge
+}
+
+pub fn set_local_bridge_config(config: crate::bridge::BridgeConfig) -> Result<(), AppError> {
+    mutate_settings(|settings| {
+        settings.local_bridge = config;
     })
 }
 

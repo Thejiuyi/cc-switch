@@ -10,6 +10,8 @@ export { usageApi } from "./usage";
 export { vscodeApi } from "./vscode";
 export { openclawApi } from "./openclaw";
 export { sessionsApi } from "./sessions";
+export { bridgeApi } from "./bridge";
+export type { BridgeConfig, BridgeScope, BridgeStatus } from "./bridge";
 export * as authApi from "./auth";
 export * as copilotApi from "./copilot";
 export type { ProviderSwitchEvent } from "./providers";

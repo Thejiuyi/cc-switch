@@ -1,0 +1,907 @@
+use super::types::{
+    AppModeResponse, BridgeConfig, BridgeDiscoveryFile, BridgeScope, HostRegisterResponse,
+    ProvidersResponse, BRIDGE_PROTOCOL_VERSION, BRIDGE_SERVICE,
+};
+use super::BridgeService;
+use crate::app_config::AppType;
+use crate::database::Database;
+use crate::provider::Provider;
+use crate::store::AppState;
+use futures::StreamExt;
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+struct TestHarness {
+    _tmp: TempDir,
+    discovery_path: PathBuf,
+    state: AppState,
+    bridge: BridgeService,
+    base_url: String,
+    port: u16,
+    token: String,
+    client: Client,
+}
+
+impl TestHarness {
+    async fn start(scopes: Vec<BridgeScope>) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let discovery_path = tmp.path().join("bridge.json");
+        let db = Arc::new(Database::memory().expect("in-memory db"));
+        let state = AppState::new(db);
+        let bridge = BridgeService::new(state.clone(), None)
+            .with_discovery_path(discovery_path.clone());
+        let cfg = BridgeConfig {
+            enabled: true,
+            scopes,
+            prepare_timeout_ms: 2000,
+        };
+        let status = bridge.start(cfg).await.expect("bridge start");
+        assert!(status.running);
+        let base_url = status.base_url.expect("base_url");
+        let port = base_url
+            .rsplit(':')
+            .next()
+            .expect("port segment")
+            .parse::<u16>()
+            .expect("u16 port");
+
+        let raw = fs::read(&discovery_path).expect("read bridge.json");
+        let doc: BridgeDiscoveryFile = serde_json::from_slice(&raw).expect("parse bridge.json");
+        let client = Client::builder().no_proxy().build().expect("reqwest client");
+
+        Self {
+            _tmp: tmp,
+            discovery_path,
+            state,
+            bridge,
+            base_url,
+            port,
+            token: doc.token,
+            client,
+        }
+    }
+
+    async fn stop(self) {
+        self.bridge.stop().await;
+    }
+}
+
+async fn send_raw_http(port: u16, path: &str, host: &str, token: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect loopback");
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read resp");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("HTTP status code");
+    (status, text)
+}
+
+async fn read_next_sse_event(
+    stream: &mut (impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin),
+    buffer: &mut String,
+    target_event: &str,
+    timeout: Duration,
+) -> (String, Value) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(pos) = buffer.find("\n\n") {
+            let block = buffer[..pos].to_string();
+            buffer.drain(..pos + 2);
+            let mut event_name = String::new();
+            let mut data_lines = Vec::new();
+            for line in block.lines() {
+                let line = line.trim_end_matches('\r');
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event_name = rest.trim().to_string();
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.trim());
+                }
+            }
+            if event_name == target_event {
+                let data_str = data_lines.join("\n");
+                let json: Value = serde_json::from_str(&data_str).expect("parse SSE JSON");
+                return (event_name, json);
+            }
+            continue;
+        }
+        let chunk = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out waiting for SSE event")
+            .expect("SSE stream ended")
+            .expect("SSE chunk error");
+        let text = String::from_utf8_lossy(&chunk).replace("\r\n", "\n");
+        buffer.push_str(&text);
+    }
+}
+
+#[tokio::test]
+async fn rejects_missing_and_wrong_bearer_token() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+
+    let res_missing = h
+        .client
+        .get(format!("{}/v1/health", h.base_url))
+        .send()
+        .await
+        .expect("send missing");
+    assert_eq!(res_missing.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = res_missing.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "UNAUTHORIZED");
+
+    let res_wrong = h
+        .client
+        .get(format!("{}/v1/health", h.base_url))
+        .bearer_auth("0".repeat(64))
+        .send()
+        .await
+        .expect("send wrong");
+    assert_eq!(res_wrong.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = res_wrong.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "UNAUTHORIZED");
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rejects_requests_with_origin_header() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+
+    for origin in ["https://evil.example", "null"] {
+        let res = h
+            .client
+            .get(format!("{}/v1/health", h.base_url))
+            .bearer_auth(&h.token)
+            .header("Origin", origin)
+            .send()
+            .await
+            .expect("send origin");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body: Value = res.json().await.expect("json");
+        assert_eq!(body["error"]["code"], "ORIGIN_REJECTED");
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn validates_host_header_strictly() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+
+    let (bad_dns_status, bad_dns_body) =
+        send_raw_http(h.port, "/v1/health", &format!("evil.example:{}", h.port), &h.token).await;
+    assert_eq!(bad_dns_status, 403);
+    assert!(bad_dns_body.contains("HOST_REJECTED"));
+
+    let (bad_port_status, bad_port_body) =
+        send_raw_http(h.port, "/v1/health", "127.0.0.1:1", &h.token).await;
+    assert_eq!(bad_port_status, 403);
+    assert!(bad_port_body.contains("HOST_REJECTED"));
+
+    let (ok_ip, _) =
+        send_raw_http(h.port, "/v1/health", &format!("127.0.0.1:{}", h.port), &h.token).await;
+    assert_eq!(ok_ip, 200);
+
+    let (ok_localhost, _) =
+        send_raw_http(h.port, "/v1/health", &format!("localhost:{}", h.port), &h.token).await;
+    assert_eq!(ok_localhost, 200);
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rejects_mutating_post_without_json_content_type() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+
+    let res = h
+        .client
+        .post(format!("{}/v1/apps/claude/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .header("Content-Type", "text/plain")
+        .body("{\"mode\":\"direct\"}")
+        .send()
+        .await
+        .expect("send text/plain");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body: Value = res.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "INVALID_REQUEST");
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn enforces_scopes_on_switch_endpoints() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+
+    let res = h
+        .client
+        .post(format!("{}/v1/apps/claude/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "mode": "direct" }))
+        .send()
+        .await
+        .expect("send mode");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body: Value = res.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "SCOPE_DENIED");
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn redacts_secrets_from_provider_and_proxy_responses() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+
+    let claude_secret = "sk-ant-sentinel-999";
+    let agy_secret = "AIzaSentinelSecret";
+
+    let claude_provider = Provider::with_id(
+        "claude-third-party".to_string(),
+        "Claude Third Party".to_string(),
+        json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": claude_secret,
+                "ANTHROPIC_BASE_URL": "https://example.invalid"
+            }
+        }),
+        None,
+    );
+    h.state
+        .db
+        .save_provider(&AppType::Claude, &claude_provider)
+        .expect("save claude provider");
+
+    let agy_provider = Provider::with_id(
+        "agy-third-party".to_string(),
+        "Agy Third Party".to_string(),
+        json!({
+            "gateway": {
+                "url": "https://example.invalid/agy",
+                "apiKey": agy_secret,
+                "wireProtocol": "genai"
+            }
+        }),
+        None,
+    );
+    h.state
+        .db
+        .save_provider(&AppType::Agy, &agy_provider)
+        .expect("save agy provider");
+
+    for (path, secret) in [
+        ("/v1/apps/claude/providers", claude_secret),
+        ("/v1/apps/agy/providers", agy_secret),
+        ("/v1/proxy/status", claude_secret),
+        ("/v1/proxy/status", agy_secret),
+    ] {
+        let res = h
+            .client
+            .get(format!("{}{path}", h.base_url))
+            .bearer_auth(&h.token)
+            .send()
+            .await
+            .expect("GET endpoint");
+        assert_eq!(res.status(), StatusCode::OK, "path={path}");
+        let body = res.text().await.expect("body text");
+        assert!(
+            !body.contains(secret),
+            "secret leaked in {path}: {body}"
+        );
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn discovery_file_lifecycle() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    assert!(h.discovery_path.exists());
+
+    let raw = fs::read(&h.discovery_path).expect("read discovery");
+    let doc: BridgeDiscoveryFile = serde_json::from_slice(&raw).expect("parse discovery");
+    assert_eq!(doc.version, BRIDGE_PROTOCOL_VERSION);
+    assert_eq!(doc.service, BRIDGE_SERVICE);
+    assert_eq!(doc.pid, std::process::id());
+    assert_eq!(doc.base_url, h.base_url);
+    assert_eq!(doc.token.len(), 64);
+    assert!(doc.token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let path = h.discovery_path.clone();
+    h.stop().await;
+    assert!(!path.exists(), "bridge.json should be removed on stop()");
+}
+
+#[tokio::test]
+async fn host_sse_prepare_ack_and_write_lock() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    let hosts = h.bridge.hosts().await.expect("running hosts");
+
+    // Register a host supporting prepare for claude.
+    let reg: HostRegisterResponse = h
+        .client
+        .post(format!("{}/v1/hosts/register", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({
+            "host_name": "paseo-test-host",
+            "host_version": "0.23.0",
+            "apps": ["claude"],
+            "supports_prepare": true
+        }))
+        .send()
+        .await
+        .expect("register host")
+        .error_for_status()
+        .expect("register ok")
+        .json()
+        .await
+        .expect("register json");
+
+    // Subscribe to SSE stream.
+    let sse_resp = h
+        .client
+        .get(format!("{}/v1/events?host_id={}", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("connect SSE")
+        .error_for_status()
+        .expect("SSE 200");
+    let mut sse_stream = sse_resp.bytes_stream();
+    let mut sse_buf = String::new();
+
+    // Wait briefly for server handler to increment active_sse.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1) Ready ACK finishes early.
+    let hosts_ready = Arc::clone(&hosts);
+    let ready_task = tokio::spawn(async move {
+        let start = Instant::now();
+        let res = hosts_ready
+            .prepare_switch("claude", Some("a".into()), "b", 2500, false)
+            .await;
+        (res, start.elapsed())
+    });
+    let (_, data) =
+        read_next_sse_event(&mut sse_stream, &mut sse_buf, "switch.prepare", Duration::from_secs(2))
+            .await;
+    let switch_id = data["switch_id"].as_str().expect("switch_id").to_string();
+    let ack_res = h
+        .client
+        .post(format!("{}/v1/hosts/{}/ack", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .json(&json!({ "switch_id": switch_id, "status": "ready" }))
+        .send()
+        .await
+        .expect("send ready ack");
+    assert_eq!(ack_res.status(), StatusCode::OK);
+    let (ready_res, elapsed) = ready_task.await.expect("ready join");
+    assert!(ready_res.is_ok(), "ready ACK should succeed");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "ready ACK should finish early, took {elapsed:?}"
+    );
+
+    // 2) Busy ACK returns HOST_BUSY when !force.
+    let hosts_busy = Arc::clone(&hosts);
+    let busy_task = tokio::spawn(async move {
+        hosts_busy
+            .prepare_switch("claude", Some("a".into()), "b", 2500, false)
+            .await
+    });
+    let (_, data) =
+        read_next_sse_event(&mut sse_stream, &mut sse_buf, "switch.prepare", Duration::from_secs(2))
+            .await;
+    let switch_id = data["switch_id"].as_str().expect("switch_id").to_string();
+    let ack_res = h
+        .client
+        .post(format!("{}/v1/hosts/{}/ack", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .json(&json!({
+            "switch_id": switch_id,
+            "status": "busy",
+            "message": "active turn"
+        }))
+        .send()
+        .await
+        .expect("send busy ack");
+    assert_eq!(ack_res.status(), StatusCode::OK);
+    let busy_err = busy_task.await.expect("busy join").expect_err("expected busy");
+    assert_eq!(busy_err.status, StatusCode::CONFLICT);
+    assert_eq!(busy_err.code, "HOST_BUSY");
+
+    // 3) Busy ACK still proceeds when force=true.
+    let hosts_force = Arc::clone(&hosts);
+    let force_task = tokio::spawn(async move {
+        hosts_force
+            .prepare_switch("claude", Some("a".into()), "b", 2500, true)
+            .await
+    });
+    let (_, data) =
+        read_next_sse_event(&mut sse_stream, &mut sse_buf, "switch.prepare", Duration::from_secs(2))
+            .await;
+    let switch_id = data["switch_id"].as_str().expect("switch_id").to_string();
+    let ack_res = h
+        .client
+        .post(format!("{}/v1/hosts/{}/ack", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .json(&json!({ "switch_id": switch_id, "status": "busy" }))
+        .send()
+        .await
+        .expect("send force busy ack");
+    assert_eq!(ack_res.status(), StatusCode::OK);
+    assert!(force_task.await.expect("force join").is_ok());
+
+    // 4) Silent host times out (clamped to 2000ms) and is skipped automatically.
+    let silent_start = Instant::now();
+    let silent_res = hosts
+        .prepare_switch("claude", Some("a".into()), "b", 2000, false)
+        .await;
+    assert!(silent_res.is_ok(), "silent host should be skipped on timeout");
+    assert!(silent_start.elapsed() >= Duration::from_millis(1900));
+
+    // 5) Write lock held returns 423 SWITCH_IN_PROGRESS.
+    let lock = h.bridge.write_lock();
+    let _guard = lock.lock().await;
+    let locked_res = h
+        .client
+        .post(format!("{}/v1/apps/claude/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "mode": "direct" }))
+        .send()
+        .await
+        .expect("send locked");
+    assert_eq!(locked_res.status(), StatusCode::LOCKED);
+    let locked_body: Value = locked_res.json().await.expect("locked json");
+    assert_eq!(locked_body["error"]["code"], "SWITCH_IN_PROGRESS");
+    drop(_guard);
+
+    drop(sse_stream);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn reports_dsh_additive_mode_and_unified_claude_providers() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+
+    let dsh_mode: AppModeResponse = h
+        .client
+        .get(format!("{}/v1/apps/dsh/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("GET dsh mode")
+        .error_for_status()
+        .expect("dsh mode ok")
+        .json()
+        .await
+        .expect("dsh mode json");
+    assert_eq!(dsh_mode.mode, "additive");
+    assert!(dsh_mode.additive);
+    assert!(!dsh_mode.supports_route);
+    assert!(!dsh_mode.supports_stack);
+
+    let mut official = Provider::with_id(
+        "claude-official".to_string(),
+        "Claude Official".to_string(),
+        json!({}),
+        None,
+    );
+    official.category = Some("official".to_string());
+    h.state
+        .db
+        .save_provider(&AppType::Claude, &official)
+        .expect("save official");
+
+    let third_party = Provider::with_id(
+        "claude-tp".to_string(),
+        "Claude API".to_string(),
+        json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": "sk-ant-test-only",
+                "ANTHROPIC_BASE_URL": "https://example.invalid"
+            }
+        }),
+        None,
+    );
+    h.state
+        .db
+        .save_provider(&AppType::Claude, &third_party)
+        .expect("save third party");
+
+    let list: ProvidersResponse = h
+        .client
+        .get(format!("{}/v1/apps/claude/providers", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("GET claude providers")
+        .error_for_status()
+        .expect("claude providers ok")
+        .json()
+        .await
+        .expect("claude providers json");
+
+    assert_eq!(list.app, "claude");
+    let off_item = list
+        .providers
+        .iter()
+        .find(|p| p.id == "claude-official")
+        .expect("official item");
+    assert_eq!(off_item.kind, "official_native");
+    assert!(off_item.capabilities.can_direct);
+    assert!(!off_item.capabilities.can_route);
+    assert!(!off_item.capabilities.can_stack);
+
+    let tp_item = list
+        .providers
+        .iter()
+        .find(|p| p.id == "claude-tp")
+        .expect("third party item");
+    assert_eq!(tp_item.kind, "third_party");
+    assert!(tp_item.capabilities.can_direct);
+    assert!(tp_item.capabilities.can_route);
+    assert!(tp_item.capabilities.can_stack);
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn stop_completes_promptly_with_open_sse_stream() {
+    let h = TestHarness::start(vec![BridgeScope::Read]).await;
+    let sse_resp = h
+        .client
+        .get(format!("{}/v1/events", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("connect SSE")
+        .error_for_status()
+        .expect("SSE 200");
+    let _sse_stream = sse_resp.bytes_stream();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let start = Instant::now();
+    h.stop().await;
+    assert!(
+        start.elapsed() < Duration::from_millis(1000),
+        "stop() stalled on open SSE stream: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn disconnect_unblocks_prepare_switch_promptly() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    let hosts = h.bridge.hosts().await.expect("hosts");
+
+    let reg: HostRegisterResponse = h
+        .client
+        .post(format!("{}/v1/hosts/register", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({
+            "host_name": "drop-test",
+            "apps": ["claude"],
+            "supports_prepare": true
+        }))
+        .send()
+        .await
+        .expect("register")
+        .error_for_status()
+        .expect("register ok")
+        .json()
+        .await
+        .expect("register json");
+
+    let sse_resp = h
+        .client
+        .get(format!("{}/v1/events?host_id={}", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("SSE")
+        .error_for_status()
+        .expect("SSE ok");
+    let mut sse_stream = sse_resp.bytes_stream();
+    let mut sse_buf = String::new();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let hosts_wait = Arc::clone(&hosts);
+    let task = tokio::spawn(async move {
+        let start = Instant::now();
+        let res = hosts_wait
+            .prepare_switch("claude", Some("a".into()), "b", 2500, false)
+            .await;
+        (res, start.elapsed())
+    });
+
+    let _ = read_next_sse_event(
+        &mut sse_stream,
+        &mut sse_buf,
+        "switch.prepare",
+        Duration::from_secs(2),
+    )
+    .await;
+    drop(sse_stream);
+
+    let (res, elapsed) = task.await.expect("join");
+    assert!(res.is_ok(), "disconnected host should be skipped");
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "disconnect should unblock prepare_switch promptly, took {elapsed:?}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn rejects_duplicate_and_non_canonical_headers_and_malformed_json() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+
+    for bad_host in [
+        format!("127.0.0.1:0{}", h.port),
+        format!("127.0.0.1:+{}", h.port),
+    ] {
+        let (status, body) = send_raw_http(h.port, "/v1/health", &bad_host, &h.token).await;
+        assert_eq!(status, 403, "bad_host={bad_host}");
+        assert!(body.contains("HOST_REJECTED"));
+    }
+
+    // Duplicate Host header.
+    let mut stream = TcpStream::connect(("127.0.0.1", h.port))
+        .await
+        .expect("connect");
+    let req = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        h.port, h.port, h.token
+    );
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 403"), "dup Host response: {text}");
+
+    // Duplicate Content-Type header.
+    let mut stream = TcpStream::connect(("127.0.0.1", h.port))
+        .await
+        .expect("connect");
+    let body = "{\"mode\":\"direct\"}";
+    let req = format!(
+        "POST /v1/apps/claude/mode HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        h.port, h.token, body.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 400"), "dup CT response: {text}");
+
+    // Malformed JSON returns structured JSON error envelope.
+    let bad_json = h
+        .client
+        .post(format!("{}/v1/apps/claude/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .header("Content-Type", "application/json")
+        .body("{not-json")
+        .send()
+        .await
+        .expect("send malformed json");
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+    let err_body: Value = bad_json.json().await.expect("json error envelope");
+    assert_eq!(err_body["error"]["code"], "INVALID_REQUEST");
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn audit_regressions_config_codex_dsh_overflow_and_read_only_host() {
+    // M2: validate_and_normalize rejects empty scopes when enabled and clamps timeout.
+    let mut empty_cfg = BridgeConfig {
+        enabled: true,
+        scopes: vec![],
+        prepare_timeout_ms: 99_999,
+    };
+    assert!(empty_cfg.validate_and_normalize().is_err());
+    let mut dup_cfg = BridgeConfig {
+        enabled: true,
+        scopes: vec![BridgeScope::Read, BridgeScope::Read],
+        prepare_timeout_ms: 100,
+    };
+    dup_cfg.validate_and_normalize().expect("valid");
+    assert_eq!(dup_cfg.scopes, vec![BridgeScope::Read]);
+    assert_eq!(dup_cfg.prepare_timeout_ms, 2000);
+
+    // M5: sanitize_bridge_text scrubs bearer/API key markers.
+    let scrubbed = super::providers::sanitize_bridge_text("oops sk-ant-sentinel-999");
+    assert!(!scrubbed.contains("sk-ant-sentinel-999"));
+    assert!(scrubbed.contains("[REDACTED]"));
+
+    // M7: read-only bridge ignores supports_prepare=true so switches cannot stall.
+    let h_ro = TestHarness::start(vec![BridgeScope::Read]).await;
+    let hosts_ro = h_ro.bridge.hosts().await.expect("hosts");
+    let reg_ro: HostRegisterResponse = h_ro
+        .client
+        .post(format!("{}/v1/hosts/register", h_ro.base_url))
+        .bearer_auth(&h_ro.token)
+        .json(&json!({
+            "host_name": "ro-host",
+            "apps": ["claude"],
+            "supports_prepare": true
+        }))
+        .send()
+        .await
+        .expect("register ro")
+        .error_for_status()
+        .expect("register ro ok")
+        .json()
+        .await
+        .expect("json");
+    let sse_ro = h_ro
+        .client
+        .get(format!("{}/v1/events?host_id={}", h_ro.base_url, reg_ro.host_id))
+        .bearer_auth(&h_ro.token)
+        .send()
+        .await
+        .expect("SSE ro")
+        .error_for_status()
+        .expect("SSE ro ok");
+    let _stream_ro = sse_ro.bytes_stream();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let start = Instant::now();
+    hosts_ro
+        .prepare_switch("claude", None, "next", 2500, false)
+        .await
+        .expect("ro host skipped");
+    assert!(start.elapsed() < Duration::from_millis(300));
+
+    // M6: since_revision=u64::MAX must not panic/overflow.
+    let max_sse = h_ro
+        .client
+        .get(format!("{}/v1/events?since_revision={}", h_ro.base_url, u64::MAX))
+        .bearer_auth(&h_ro.token)
+        .send()
+        .await
+        .expect("SSE u64::MAX");
+    assert_eq!(max_sse.status(), StatusCode::OK);
+    drop(max_sse);
+
+    // M3: Codex official card has can_route=true, can_stack=false.
+    let mut codex_off = Provider::with_id(
+        "codex-official".to_string(),
+        "Codex Official".to_string(),
+        json!({}),
+        None,
+    );
+    codex_off.category = Some("official".to_string());
+    h_ro.state
+        .db
+        .save_provider(&AppType::Codex, &codex_off)
+        .expect("save codex official");
+    let codex_list: ProvidersResponse = h_ro
+        .client
+        .get(format!("{}/v1/apps/codex/providers", h_ro.base_url))
+        .bearer_auth(&h_ro.token)
+        .send()
+        .await
+        .expect("codex providers")
+        .error_for_status()
+        .expect("codex ok")
+        .json()
+        .await
+        .expect("codex json");
+    let codex_item = codex_list
+        .providers
+        .iter()
+        .find(|p| p.id == "codex-official")
+        .expect("codex official item");
+    assert!(codex_item.capabilities.can_route);
+    assert!(!codex_item.capabilities.can_stack);
+    h_ro.stop().await;
+
+    // M4: POST /v1/apps/dsh/switch returns 409 MODE_CONFLICT; L4: unknown switch_id ACK returns 400.
+    let h_sw = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    let dsh_switch = h_sw
+        .client
+        .post(format!("{}/v1/apps/dsh/switch", h_sw.base_url))
+        .bearer_auth(&h_sw.token)
+        .json(&json!({ "provider_id": "any" }))
+        .send()
+        .await
+        .expect("dsh switch");
+    assert_eq!(dsh_switch.status(), StatusCode::CONFLICT);
+    let dsh_body: Value = dsh_switch.json().await.expect("dsh json");
+    assert_eq!(dsh_body["error"]["code"], "MODE_CONFLICT");
+
+    let reg: HostRegisterResponse = h_sw
+        .client
+        .post(format!("{}/v1/hosts/register", h_sw.base_url))
+        .bearer_auth(&h_sw.token)
+        .json(&json!({ "host_name": "ack-test", "apps": ["claude"], "supports_prepare": true }))
+        .send()
+        .await
+        .expect("register")
+        .error_for_status()
+        .expect("ok")
+        .json()
+        .await
+        .expect("json");
+    let bad_ack = h_sw
+        .client
+        .post(format!("{}/v1/hosts/{}/ack", h_sw.base_url, reg.host_id))
+        .bearer_auth(&h_sw.token)
+        .json(&json!({ "switch_id": "nonexistent", "status": "ready" }))
+        .send()
+        .await
+        .expect("bad ack");
+    assert_eq!(bad_ack.status(), StatusCode::BAD_REQUEST);
+    let ack_body: Value = bad_ack.json().await.expect("ack json");
+    assert_eq!(ack_body["error"]["code"], "INVALID_REQUEST");
+    h_sw.stop().await;
+}
+
+#[tokio::test]
+async fn prepare_switch_has_no_missed_wakeup_under_immediate_ack() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    let hosts = h.bridge.hosts().await.expect("hosts");
+    let reg = hosts
+        .register(
+            super::types::HostRegisterRequest {
+                host_name: "fast-ack".to_string(),
+                host_version: None,
+                apps: vec!["claude".to_string()],
+                supports_prepare: true,
+            },
+            true,
+        )
+        .expect("register");
+    let (_, _, mut rx, _guard) = hosts.subscribe(Some(reg.host_id.clone()), None);
+
+    for _ in 0..25 {
+        let hosts_ack = Arc::clone(&hosts);
+        let host_id = reg.host_id.clone();
+        let prepare_fut = hosts.prepare_switch("claude", Some("a".into()), "b", 2500, false);
+        let start = Instant::now();
+        let ack_task = tokio::spawn(async move {
+            if let Ok(evt) = rx.recv().await {
+                if evt.event == "switch.prepare" {
+                    if let Some(id) = evt.data["switch_id"].as_str() {
+                        let _ = hosts_ack.ack(
+                            &host_id,
+                            super::types::HostAckRequest {
+                                switch_id: id.to_string(),
+                                status: "ready".to_string(),
+                                active_sessions: Some(0),
+                                message: None,
+                            },
+                        );
+                    }
+                }
+            }
+            rx
+        });
+        let res = prepare_fut.await;
+        rx = ack_task.await.expect("ack join");
+        assert!(res.is_ok());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "possible missed wakeup, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    h.stop().await;
+}

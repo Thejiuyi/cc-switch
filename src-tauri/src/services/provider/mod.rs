@@ -8200,8 +8200,27 @@ impl ProviderService {
     /// - 直连模式：切换式应用只替换客户端文件里的关键字段（不回填），文件和指针在同一个
     ///   操作里提交；累加式应用按各自的规则写入。
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
+        Self::switch_with_policy(state, app_type, id, true)
+    }
+
+    /// Strict direct-only switch used by the Local Bridge API: never delegates
+    /// to proxy routing if the app entered route/stack mode while waiting for the lock.
+    pub(crate) fn switch_direct_only(
+        state: &AppState,
+        app_type: AppType,
+        id: &str,
+    ) -> Result<SwitchResult, AppError> {
+        Self::switch_with_policy(state, app_type, id, false)
+    }
+
+    fn switch_with_policy(
+        state: &AppState,
+        app_type: AppType,
+        id: &str,
+        allow_proxy_route: bool,
+    ) -> Result<SwitchResult, AppError> {
         let app = app_type.as_str().to_string();
-        let result = Self::switch_inner(state, app_type, id);
+        let result = Self::switch_inner(state, app_type, id, allow_proxy_route);
         match &result {
             Ok(result) if result.warnings.is_empty() => {
                 log::info!("[SWITCH] {app} 切到 {id} 完成");
@@ -8232,6 +8251,7 @@ impl ProviderService {
         state: &AppState,
         app_type: AppType,
         id: &str,
+        allow_proxy_route: bool,
     ) -> Result<SwitchResult, AppError> {
         crate::scope::require_enabled(&app_type)?;
         let _native_guard = lock_native_provider_operations(state, &app_type);
@@ -8326,6 +8346,22 @@ impl ProviderService {
         let _switch_guard = lock_settled_holding_native(state, &app_type)?;
 
         if crate::mode::current::is_proxy(&app_type) {
+            if !allow_proxy_route {
+                if _provider.has_official_category()
+                    && !official_provider_supports_proxy_takeover(&app_type, _provider)
+                {
+                    return Err(AppError::localized(
+                        "switch.official_blocked_by_proxy",
+                        "路由模式下不能切换到官方供应商，请先退出路由模式。",
+                        "Official account cannot be switched while in route/stack mode.",
+                    ));
+                }
+                return Err(AppError::localized(
+                    "switch.mode_conflict",
+                    "应用已进入路由/聚合模式，拒绝静默改为路由切换。",
+                    "App entered route/stack mode during switch preparation.",
+                ));
+            }
             // 代理模式：只换代理路由，直连指针不变。契约没变时客户端文件不读也不写；
             // 变了在同一个操作里先改写客户端，再发布路由。
             if _provider.has_official_category()
