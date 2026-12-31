@@ -161,6 +161,9 @@ async fn handle_events(
 
     let stream = async_stream::stream! {
         let _guard = guard;
+        if *shutdown.borrow_and_update() {
+            return;
+        }
         if gap {
             let payload = json!({ "revision": current_rev, "gap": true });
             if let Ok(data) = serde_json::to_string(&payload) {

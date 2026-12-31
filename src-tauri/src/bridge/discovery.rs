@@ -27,11 +27,26 @@ pub fn generate_token() -> Result<String, AppError> {
 
 fn ensure_not_symlink(path: &Path) -> Result<(), AppError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AppError::Config(
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(AppError::Config(
             "Refusing to write bridge.json through a symbolic link".into(),
         )),
         Ok(_) | Err(_) => Ok(()),
     }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Atomically write `~/.cc-switch/bridge.json` with owner-only permissions created
@@ -240,6 +255,12 @@ fn write_and_replace_windows(
                         return Err(AppError::Config(format!(
                             "WriteFile failed for bridge.json temp file (Win32 error {err})"
                         )));
+                    }
+                    if written == 0 {
+                        return Err(AppError::Config(
+                            "WriteFile made no progress for bridge.json temp file (WriteZero)"
+                                .into(),
+                        ));
                     }
                     written_total += written as usize;
                 }

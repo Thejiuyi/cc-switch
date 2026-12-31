@@ -8210,6 +8210,9 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<SwitchResult, AppError> {
+        if app_type == AppType::Agy {
+            return agy_direct::switch_direct_only(state, id);
+        }
         Self::switch_with_policy(state, app_type, id, false)
     }
 

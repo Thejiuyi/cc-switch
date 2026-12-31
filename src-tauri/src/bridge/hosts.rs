@@ -45,6 +45,20 @@ pub struct HostCoordinator {
     pending_prepares: Mutex<HashMap<String, PendingPrepare>>,
 }
 
+struct PendingPrepareGuard<'a> {
+    pending_prepares: &'a Mutex<HashMap<String, PendingPrepare>>,
+    switch_id: String,
+}
+
+impl Drop for PendingPrepareGuard<'_> {
+    fn drop(&mut self) {
+        self.pending_prepares
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.switch_id);
+    }
+}
+
 pub struct SseConnectionGuard {
     coordinator: Arc<HostCoordinator>,
     host_id: Option<String>,
@@ -80,6 +94,14 @@ impl HostCoordinator {
 
     pub fn registered_host_count(&self) -> usize {
         self.hosts.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub fn pending_prepare_count(&self) -> usize {
+        self.pending_prepares
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn register(
@@ -205,7 +227,9 @@ impl HostCoordinator {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for pending in pending_map.values_mut() {
-                if pending.expected_hosts.remove(host_id) {
+                let removed_expected = pending.expected_hosts.remove(host_id);
+                let removed_busy = pending.busy_hosts.remove(host_id).is_some();
+                if removed_expected || removed_busy {
                     pending.acked_hosts.remove(host_id);
                     if !pending.busy_hosts.is_empty()
                         || pending.acked_hosts.len() >= pending.expected_hosts.len()
@@ -334,6 +358,31 @@ impl HostCoordinator {
                 },
             );
         }
+        let _pending_guard = PendingPrepareGuard {
+            pending_prepares: &self.pending_prepares,
+            switch_id: switch_id.clone(),
+        };
+
+        // Re-check connected hosts after inserting into pending_prepares to close
+        // the race where a host disconnected right between scan and insert.
+        let still_empty = {
+            let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .pending_prepares
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = map.get_mut(&switch_id) {
+                pending.expected_hosts.retain(|id| {
+                    hosts.get(id).is_some_and(|h| h.active_sse > 0)
+                });
+                pending.expected_hosts.is_empty()
+            } else {
+                true
+            }
+        };
+        if still_empty {
+            return Ok(switch_id);
+        }
 
         self.emit(
             "switch.prepare",
@@ -380,10 +429,7 @@ impl HostCoordinator {
             }
         };
 
-        self.pending_prepares
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&switch_id);
+        drop(_pending_guard);
 
         if !force && !busy_hosts.is_empty() {
             let rev = self.current_revision();
