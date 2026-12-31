@@ -59,6 +59,7 @@ pub struct BridgeService {
     app_state: AppState,
     agy_accounts: Option<Arc<AgyAccountManager>>,
     discovery_path: PathBuf,
+    dsh_home: Option<PathBuf>,
     write_lock: Arc<Mutex<()>>,
     lifecycle_lock: Mutex<()>,
     running: Mutex<Option<RunningBridge>>,
@@ -71,6 +72,7 @@ impl BridgeService {
             app_state,
             agy_accounts,
             discovery_path: default_discovery_path(),
+            dsh_home: None,
             write_lock: Arc::new(Mutex::new(())),
             lifecycle_lock: Mutex::new(()),
             running: Mutex::new(None),
@@ -81,6 +83,12 @@ impl BridgeService {
     #[cfg(test)]
     pub fn with_discovery_path(mut self, path: PathBuf) -> Self {
         self.discovery_path = path;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_dsh_home(mut self, path: PathBuf) -> Self {
+        self.dsh_home = Some(path);
         self
     }
 
@@ -152,6 +160,7 @@ impl BridgeService {
         let app_ctx = BridgeAppContext {
             app_state: self.app_state.clone(),
             agy_accounts: self.agy_accounts.clone(),
+            dsh_home: self.dsh_home.clone(),
             hosts: Arc::clone(&hosts),
             write_lock: Arc::clone(&self.write_lock),
             scopes: Arc::new(scopes.clone()),

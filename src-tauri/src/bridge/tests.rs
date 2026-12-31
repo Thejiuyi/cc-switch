@@ -31,12 +31,23 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start(scopes: Vec<BridgeScope>) -> Self {
+        Self::start_inner(scopes, None).await
+    }
+
+    async fn start_with_dsh(scopes: Vec<BridgeScope>, dsh_home: PathBuf) -> Self {
+        Self::start_inner(scopes, Some(dsh_home)).await
+    }
+
+    async fn start_inner(scopes: Vec<BridgeScope>, dsh_home: Option<PathBuf>) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let discovery_path = tmp.path().join("bridge.json");
         let db = Arc::new(Database::memory().expect("in-memory db"));
         let state = AppState::new(db);
-        let bridge = BridgeService::new(state.clone(), None)
+        let mut bridge = BridgeService::new(state.clone(), None)
             .with_discovery_path(discovery_path.clone());
+        if let Some(home) = dsh_home {
+            bridge = bridge.with_dsh_home(home);
+        }
         let cfg = BridgeConfig {
             enabled: true,
             scopes,
@@ -903,5 +914,271 @@ async fn prepare_switch_has_no_missed_wakeup_under_immediate_ack() {
         );
     }
 
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn dsh_endpoints_enforce_scopes_isolation_and_emit_events() {
+    let dsh_tmp = tempfile::tempdir().expect("dsh tempdir");
+    let root = dsh_tmp.path();
+    fs::create_dir_all(root.join("profiles/desktop/node_modules/billion-context")).unwrap();
+    fs::create_dir_all(root.join("profiles/acp")).unwrap();
+
+    let desktop_pkg = json!({
+        "name": "dsh-profile-desktop",
+        "private": true,
+        "dependencies": {
+            "billion-context": "^0.2.0",
+            "dsh-whale-widget": "^0.5.0"
+        },
+        "dsh": {
+            "profile": {
+                "bundles": [
+                    "@deepseek-ai/dsh-base",
+                    "@deepseek-ai/dsh-web-app",
+                    "@deepseek-ai/dsh-desktop-host",
+                    "billion-context",
+                    "dsh-whale-widget"
+                ]
+            }
+        }
+    });
+    let desktop_pkg_bytes = serde_json::to_vec_pretty(&desktop_pkg).unwrap();
+    fs::write(root.join("profiles/desktop/package.json"), &desktop_pkg_bytes).unwrap();
+    let desktop_patch = "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://desktop.example/v1\n        models: []\n";
+    fs::write(root.join("profiles/desktop/cordis.patch.yml"), desktop_patch).unwrap();
+
+    let acp_pkg = json!({
+        "name": "dsh-profile-acp",
+        "private": true,
+        "dependencies": {},
+        "dsh": {
+            "profile": {
+                "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"]
+            }
+        }
+    });
+    fs::write(
+        root.join("profiles/acp/package.json"),
+        serde_json::to_vec_pretty(&acp_pkg).unwrap(),
+    )
+    .unwrap();
+    let acp_patch = "- id: llm-pi-ai\n  config:\n    providers:\n      p:\n        api: openai-completions\n        baseURL: https://acp.example/v1\n        models: []\n";
+    fs::write(root.join("profiles/acp/cordis.patch.yml"), acp_patch).unwrap();
+
+    // 1) Bridge without `plugins` scope rejects plugin sync with 403 SCOPE_DENIED.
+    let h_no_plugins =
+        TestHarness::start_with_dsh(vec![BridgeScope::Read, BridgeScope::Switch], root.to_path_buf())
+            .await;
+    let caps: Value = h_no_plugins
+        .client
+        .get(format!("{}/v1/capabilities", h_no_plugins.base_url))
+        .bearer_auth(&h_no_plugins.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["dsh_available"], true);
+    assert_eq!(caps["dsh_endpoints"], true);
+
+    let denied = h_no_plugins
+        .client
+        .post(format!("{}/v1/dsh/plugins/sync", h_no_plugins.base_url))
+        .bearer_auth(&h_no_plugins.token)
+        .json(&json!({ "target_profile": "acp", "plugin_ids": ["billion-context"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied_body: Value = denied.json().await.unwrap();
+    assert_eq!(denied_body["error"]["code"], "SCOPE_DENIED");
+    h_no_plugins.stop().await;
+
+    // 2) Full scopes: exercise profiles, align, plugins, 422 errors, and SSE events.
+    let h = TestHarness::start_with_dsh(
+        vec![BridgeScope::Read, BridgeScope::Switch, BridgeScope::Plugins],
+        root.to_path_buf(),
+    )
+    .await;
+
+    let sse_resp = h
+        .client
+        .get(format!("{}/v1/events", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut sse_stream = sse_resp.bytes_stream();
+    let mut sse_buf = String::new();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let profiles: Value = h
+        .client
+        .get(format!("{}/v1/dsh/profiles", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profiles["active_profile"], "acp");
+    assert_eq!(profiles["diverged"], true);
+
+    // Mutating desktop returns 422 READ_ONLY_PROFILE.
+    let ro_res = h
+        .client
+        .post(format!("{}/v1/dsh/profiles", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "action": "switch", "name": "desktop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let ro_body: Value = ro_res.json().await.unwrap();
+    assert_eq!(ro_body["error"]["code"], "READ_ONLY_PROFILE");
+
+    // Create + switch CLI profile emits dsh.profile_switched.
+    let created: Value = h
+        .client
+        .post(format!("{}/v1/dsh/profiles", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "action": "create", "name": "worker-1", "base_profile": "desktop" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(created["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "worker-1"));
+
+    let switched: Value = h
+        .client
+        .post(format!("{}/v1/dsh/profiles", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "action": "switch", "name": "worker-1" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switched["active_profile"], "worker-1");
+    let (_, sw_evt) = read_next_sse_event(
+        &mut sse_stream,
+        &mut sse_buf,
+        "dsh.profile_switched",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(sw_evt["from_profile"], "acp");
+    assert_eq!(sw_evt["to_profile"], "worker-1");
+
+    // Align skips desktop and updates acp.
+    let aligned: Value = h
+        .client
+        .post(format!("{}/v1/dsh/align", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "dry_run": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(aligned["updated_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "acp"));
+    assert_eq!(
+        fs::read_to_string(root.join("profiles/desktop/cordis.patch.yml")).unwrap(),
+        desktop_patch
+    );
+
+    // GET /v1/dsh/plugins classifies ui_only_excluded and syncable.
+    let plugins: Value = h
+        .client
+        .get(format!("{}/v1/dsh/plugins?target_profile=acp", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let list = plugins["plugins"].as_array().unwrap();
+    assert_eq!(
+        list.iter().find(|p| p["id"] == "dsh-whale-widget").unwrap()["classification"],
+        "ui_only_excluded"
+    );
+    assert_eq!(
+        list.iter().find(|p| p["id"] == "billion-context").unwrap()["classification"],
+        "syncable"
+    );
+
+    // Syncing UI-only plugin returns 422 DISALLOWED_PLUGIN.
+    let bad_sync = h
+        .client
+        .post(format!("{}/v1/dsh/plugins/sync", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "target_profile": "acp", "plugin_ids": ["dsh-whale-widget"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sync.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_sync_body: Value = bad_sync.json().await.unwrap();
+    assert_eq!(bad_sync_body["error"]["code"], "DISALLOWED_PLUGIN");
+
+    // Syncing allowlisted plugin succeeds, emits dsh.plugins_changed, and leaves desktop untouched.
+    let good_sync: Value = h
+        .client
+        .post(format!("{}/v1/dsh/plugins/sync", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "target_profile": "acp", "plugin_ids": ["billion-context"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(good_sync["added"], json!(["billion-context"]));
+    let (_, plug_evt) = read_next_sse_event(
+        &mut sse_stream,
+        &mut sse_buf,
+        "dsh.plugins_changed",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(plug_evt["profile"], "acp");
+    assert_eq!(plug_evt["added"], json!(["billion-context"]));
+    assert_eq!(
+        fs::read(root.join("profiles/desktop/package.json")).unwrap(),
+        desktop_pkg_bytes
+    );
+
+    drop(sse_stream);
     h.stop().await;
 }

@@ -8,6 +8,9 @@ use super::types::{
     BRIDGE_SERVICE,
 };
 use crate::app_config::AppType;
+use crate::dsh_plugins::{
+    self, DshAlignRequest, DshIsolationError, DshPluginSyncRequest, DshProfileActionRequest,
+};
 use crate::services::agy_account::AgyAccountManager;
 use crate::store::AppState;
 use axum::{
@@ -22,8 +25,9 @@ use axum::{
 use futures::stream::Stream;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast::error::RecvError, watch, Mutex};
@@ -34,6 +38,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 pub struct BridgeAppContext {
     pub app_state: AppState,
     pub agy_accounts: Option<Arc<AgyAccountManager>>,
+    pub dsh_home: Option<PathBuf>,
     pub hosts: Arc<HostCoordinator>,
     pub write_lock: Arc<Mutex<()>>,
     pub scopes: Arc<Vec<BridgeScope>>,
@@ -51,6 +56,41 @@ fn parse_json_body<T: DeserializeOwned>(body: &Bytes, rev: u64) -> Result<T, Bri
     })
 }
 
+fn scrub_dsh_message(msg: &str, dsh_home: &StdPath) -> String {
+    let raw_home = dsh_home.to_string_lossy();
+    let redacted = if !raw_home.is_empty() {
+        msg.replace(raw_home.as_ref(), "<dsh_home>")
+    } else {
+        msg.to_string()
+    };
+    providers::sanitize_bridge_text(&redacted)
+}
+
+fn map_dsh_error(err: DshIsolationError, dsh_home: &StdPath, rev: u64) -> BridgeError {
+    match err {
+        DshIsolationError::ReadOnlyProfile(msg) => {
+            BridgeError::read_only_profile(scrub_dsh_message(&msg, dsh_home), rev)
+        }
+        DshIsolationError::DisallowedPlugin(msg) => {
+            BridgeError::disallowed_plugin(scrub_dsh_message(&msg, dsh_home), rev)
+        }
+        DshIsolationError::ProfileDiverged(msg) => {
+            BridgeError::profile_diverged(scrub_dsh_message(&msg, dsh_home), rev)
+        }
+        DshIsolationError::LockBusy(_) => BridgeError::switch_in_progress(rev),
+        DshIsolationError::InvalidRequest(msg) => {
+            BridgeError::invalid_request(scrub_dsh_message(&msg, dsh_home), rev)
+        }
+        DshIsolationError::Internal(msg) => {
+            log::warn!(
+                "[bridge] DSH isolation internal error: {}",
+                scrub_dsh_message(&msg, dsh_home)
+            );
+            BridgeError::internal("Internal bridge error.", rev)
+        }
+    }
+}
+
 impl BridgeAppContext {
     fn revision(&self) -> u64 {
         self.hosts.current_revision()
@@ -58,6 +98,12 @@ impl BridgeAppContext {
 
     fn check_scope(&self, scope: BridgeScope) -> Result<(), BridgeError> {
         require_scope(&self.scopes, scope, self.revision())
+    }
+
+    fn dsh_home(&self) -> PathBuf {
+        self.dsh_home
+            .clone()
+            .unwrap_or_else(crate::dsh_config::data_dir)
     }
 }
 
@@ -76,6 +122,13 @@ pub fn build_router(ctx: BridgeAppContext, security: BridgeSecurityContext) -> R
         .route("/v1/apps/:app/stack/members", post(handle_set_stack_member))
         .route("/v1/apps/:app/quota", post(handle_quota))
         .route("/v1/proxy/status", get(handle_proxy_status))
+        .route(
+            "/v1/dsh/profiles",
+            get(handle_dsh_list_profiles).post(handle_dsh_manage_profile),
+        )
+        .route("/v1/dsh/align", post(handle_dsh_align))
+        .route("/v1/dsh/plugins", get(handle_dsh_list_plugins))
+        .route("/v1/dsh/plugins/sync", post(handle_dsh_sync_plugins))
         .with_state(ctx)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(security, enforce_security))
@@ -106,8 +159,8 @@ async fn handle_capabilities(
         scopes: (*ctx.scopes).clone(),
         apps,
         proxy_supported_apps: SUPPORTED_PROXY_APPS.iter().map(|s| (*s).to_string()).collect(),
-        dsh_available: false,
-        dsh_endpoints: false,
+        dsh_available: true,
+        dsh_endpoints: true,
         revision: ctx.revision(),
     }))
 }
@@ -344,4 +397,167 @@ async fn handle_proxy_status(
     ctx.check_scope(BridgeScope::Read)?;
     let res = providers::get_proxy_status(&ctx.app_state, ctx.revision()).await?;
     Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct DshPluginsQuery {
+    #[serde(default)]
+    target_profile: Option<String>,
+}
+
+async fn handle_dsh_list_profiles(
+    State(ctx): State<BridgeAppContext>,
+) -> Result<Json<Value>, BridgeError> {
+    ctx.check_scope(BridgeScope::Read)?;
+    let rev = ctx.revision();
+    let dsh_home = ctx.dsh_home();
+    let home_for_task = dsh_home.clone();
+    let res = tokio::task::spawn_blocking(move || dsh_plugins::list_profiles_in(&home_for_task))
+        .await
+        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
+    Ok(Json(json!({
+        "profiles": res.profiles,
+        "active_profile": res.active_profile,
+        "diverged": res.diverged,
+        "revision": rev,
+    })))
+}
+
+async fn handle_dsh_manage_profile(
+    State(ctx): State<BridgeAppContext>,
+    body: Bytes,
+) -> Result<Json<Value>, BridgeError> {
+    ctx.check_scope(BridgeScope::Switch)?;
+    let rev = ctx.revision();
+    let req: DshProfileActionRequest = parse_json_body(&body, rev)?;
+    let _lock = ctx
+        .write_lock
+        .try_lock()
+        .map_err(|_| BridgeError::switch_in_progress(rev))?;
+    let action = req.action.trim().to_string();
+    let dsh_home = ctx.dsh_home();
+    let home_for_task = dsh_home.clone();
+    let (before_active, res) = tokio::task::spawn_blocking(move || {
+        let before = dsh_plugins::list_profiles_in(&home_for_task)
+            .ok()
+            .map(|p| p.active_profile);
+        let updated = dsh_plugins::manage_profile_in(&home_for_task, req)?;
+        Ok::<_, DshIsolationError>((before, updated))
+    })
+    .await
+    .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+    .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
+
+    let final_rev = if action == "switch" || before_active.as_deref() != Some(res.active_profile.as_str()) {
+        ctx.hosts
+            .emit(
+                "dsh.profile_switched",
+                json!({
+                    "from_profile": before_active,
+                    "to_profile": res.active_profile,
+                }),
+            )
+            .revision
+    } else {
+        ctx.revision()
+    };
+
+    Ok(Json(json!({
+        "profiles": res.profiles,
+        "active_profile": res.active_profile,
+        "diverged": res.diverged,
+        "revision": final_rev,
+    })))
+}
+
+async fn handle_dsh_align(
+    State(ctx): State<BridgeAppContext>,
+    body: Bytes,
+) -> Result<Json<Value>, BridgeError> {
+    ctx.check_scope(BridgeScope::Switch)?;
+    let rev = ctx.revision();
+    let req: DshAlignRequest = if body.is_empty() {
+        DshAlignRequest::default()
+    } else {
+        parse_json_body(&body, rev)?
+    };
+    let _lock = ctx
+        .write_lock
+        .try_lock()
+        .map_err(|_| BridgeError::switch_in_progress(rev))?;
+    let dsh_home = ctx.dsh_home();
+    let home_for_task = dsh_home.clone();
+    let res = tokio::task::spawn_blocking(move || dsh_plugins::align_profiles_in(&home_for_task, req))
+        .await
+        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
+    Ok(Json(json!({
+        "dry_run": res.dry_run,
+        "aligned_providers": res.aligned_providers,
+        "updated_profiles": res.updated_profiles,
+        "skipped_read_only": res.skipped_read_only,
+        "revision": ctx.revision(),
+    })))
+}
+
+async fn handle_dsh_list_plugins(
+    State(ctx): State<BridgeAppContext>,
+    Query(query): Query<DshPluginsQuery>,
+) -> Result<Json<Value>, BridgeError> {
+    ctx.check_scope(BridgeScope::Read)?;
+    let rev = ctx.revision();
+    let target = query.target_profile.unwrap_or_else(|| dsh_plugins::ACP_PROFILE.to_string());
+    let dsh_home = ctx.dsh_home();
+    let home_for_task = dsh_home.clone();
+    let res = tokio::task::spawn_blocking(move || dsh_plugins::list_plugins_in(&home_for_task, &target))
+        .await
+        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
+    Ok(Json(json!({
+        "source_profile": res.source_profile,
+        "target_profile": res.target_profile,
+        "plugins": res.plugins,
+        "revision": rev,
+    })))
+}
+
+async fn handle_dsh_sync_plugins(
+    State(ctx): State<BridgeAppContext>,
+    body: Bytes,
+) -> Result<Json<Value>, BridgeError> {
+    ctx.check_scope(BridgeScope::Plugins)?;
+    let rev = ctx.revision();
+    let req: DshPluginSyncRequest = parse_json_body(&body, rev)?;
+    let _lock = ctx
+        .write_lock
+        .try_lock()
+        .map_err(|_| BridgeError::switch_in_progress(rev))?;
+    let dsh_home = ctx.dsh_home();
+    let home_for_task = dsh_home.clone();
+    let res = tokio::task::spawn_blocking(move || dsh_plugins::sync_plugins_in(&home_for_task, req))
+        .await
+        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
+
+    let final_rev = ctx
+        .hosts
+        .emit(
+            "dsh.plugins_changed",
+            json!({
+                "profile": res.profile,
+                "added": res.added,
+                "removed": res.removed,
+                "skipped": res.skipped,
+            }),
+        )
+        .revision;
+
+    Ok(Json(json!({
+        "profile": res.profile,
+        "added": res.added,
+        "removed": res.removed,
+        "skipped": res.skipped,
+        "revision": final_rev,
+    })))
 }

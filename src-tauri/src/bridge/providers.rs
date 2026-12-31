@@ -312,7 +312,7 @@ pub async fn set_mode(
     }
 
     let after = get_mode(state, app, hosts.current_revision())?;
-    let event = hosts.emit(
+    hosts.emit(
         "mode.changed",
         json!({
             "app": app.as_str(),
