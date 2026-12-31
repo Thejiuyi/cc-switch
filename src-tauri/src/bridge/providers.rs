@@ -9,6 +9,7 @@ use crate::app_config::AppType;
 use crate::mode::controller::{RouteSwitchKind, StackWriteError};
 use crate::provider::Provider;
 use crate::services::agy_account::AgyAccountManager;
+use crate::services::codebuddy_account::{CodebuddyAccount, CodebuddyAccountManager};
 use crate::services::provider::official_account_cards::{
     bound_official_account_id, is_official_for_app,
 };
@@ -34,14 +35,33 @@ pub fn parse_app(raw: &str, rev: u64) -> Result<AppType, BridgeError> {
     })
 }
 
-pub fn get_mode(state: &AppState, app: &AppType, rev: u64) -> Result<AppModeResponse, BridgeError> {
+pub async fn get_mode(
+    state: &AppState,
+    codebuddy_accounts: Option<&CodebuddyAccountManager>,
+    app: &AppType,
+    rev: u64,
+) -> Result<AppModeResponse, BridgeError> {
     let spec = app.spec();
     if spec.additive {
+        let direct_provider_id = if *app == AppType::Codebuddy {
+            if let Some(manager) = codebuddy_accounts {
+                let current_id = manager
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|s| s.current_account_id);
+                resolve_codebuddy_direct_provider_id(state, current_id.as_deref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         return Ok(AppModeResponse {
             app: app.as_str().to_string(),
             mode: "additive".to_string(),
             attached: false,
-            direct_provider_id: None,
+            direct_provider_id,
             route_provider_id: None,
             supports_route: false,
             supports_stack: false,
@@ -80,21 +100,88 @@ pub fn get_mode(state: &AppState, app: &AppType, rev: u64) -> Result<AppModeResp
     })
 }
 
+fn resolve_codebuddy_direct_provider_id(
+    state: &AppState,
+    current_account_id: Option<&str>,
+) -> Option<String> {
+    let target = current_account_id?;
+    let rows = state.db.get_provider_rows(&AppType::Codebuddy).ok()?.readable;
+    rows.into_iter().find_map(|(_, provider)| {
+        let is_official =
+            is_official_for_app(&AppType::Codebuddy, &provider) || provider.has_official_category();
+        if !is_official {
+            return None;
+        }
+        let bound = bound_official_account_id(&AppType::Codebuddy, &provider)?;
+        (bound == target).then_some(provider.id)
+    })
+}
+
 pub async fn list_providers(
     state: &AppState,
     agy_accounts: Option<&AgyAccountManager>,
+    codebuddy_accounts: Option<&CodebuddyAccountManager>,
     app: &AppType,
     rev: u64,
 ) -> Result<ProvidersResponse, BridgeError> {
-    let mode = get_mode(state, app, rev)?;
-    let spec = app.spec();
-    let is_proxy_mode = matches!(mode.mode.as_str(), "route" | "stack");
-
     let rows = state
         .db
         .get_provider_rows(app)
         .map_err(|e| internal_logged("get_provider_rows", &e.to_string(), rev))?
         .readable;
+
+    let (codebuddy_current_account_id, codebuddy_map): (
+        Option<String>,
+        HashMap<String, CodebuddyAccount>,
+    ) = if *app == AppType::Codebuddy {
+        if let Some(manager) = codebuddy_accounts {
+            match manager.status().await.ok() {
+                Some(status) => (
+                    status.current_account_id,
+                    status
+                        .accounts
+                        .into_iter()
+                        .map(|acct| (acct.id.clone(), acct))
+                        .collect(),
+                ),
+                None => (None, HashMap::new()),
+            }
+        } else {
+            (None, HashMap::new())
+        }
+    } else {
+        (None, HashMap::new())
+    };
+
+    let mode = if *app == AppType::Codebuddy {
+        let direct_provider_id = codebuddy_current_account_id.as_deref().and_then(|target| {
+            rows.iter().find_map(|(_, provider)| {
+                let is_official =
+                    is_official_for_app(app, provider) || provider.has_official_category();
+                if !is_official {
+                    return None;
+                }
+                let bound = bound_official_account_id(app, provider)?;
+                (bound == target).then(|| provider.id.clone())
+            })
+        });
+        AppModeResponse {
+            app: app.as_str().to_string(),
+            mode: "additive".to_string(),
+            attached: false,
+            direct_provider_id,
+            route_provider_id: None,
+            supports_route: false,
+            supports_stack: false,
+            additive: true,
+            revision: rev,
+        }
+    } else {
+        get_mode(state, None, app, rev).await?
+    };
+
+    let spec = app.spec();
+    let is_proxy_mode = matches!(mode.mode.as_str(), "route" | "stack");
 
     let stack_view = if spec.stack && mode.mode == "stack" {
         crate::mode::controller::stack_view_with_clients(state, app)
@@ -150,6 +237,62 @@ pub async fn list_providers(
             .as_deref()
             .and_then(|id| agy_emails.get(id).cloned());
 
+        let (account_key, account_domain, can_direct, blocked_reason, is_direct_current) =
+            if *app == AppType::Codebuddy {
+                let cb_acct = bound_id.as_deref().and_then(|id| codebuddy_map.get(id));
+                let key = if is_official {
+                    cb_acct
+                        .map(|a| a.id.clone())
+                        .or_else(|| bound_id.clone())
+                } else {
+                    None
+                };
+                let domain = if is_official {
+                    cb_acct.and_then(|a| a.domain.clone())
+                } else {
+                    None
+                };
+                let (can_dir, blocked) = if is_official {
+                    if bound_id.is_none() {
+                        (false, Some("ACCOUNT_UNBOUND".to_string()))
+                    } else if cb_acct.is_none() {
+                        (false, Some("ACCOUNT_MISSING".to_string()))
+                    } else if cb_acct.is_some_and(|a| a.expired) {
+                        (false, Some("ACCOUNT_EXPIRED".to_string()))
+                    } else {
+                        (true, None)
+                    }
+                } else {
+                    (false, None)
+                };
+                let is_curr = is_official
+                    && bound_id.is_some()
+                    && bound_id == codebuddy_current_account_id;
+                (key, domain, can_dir, blocked, is_curr)
+            } else {
+                let requires_routing =
+                    !is_official && crate::tray::provider_needs_routing(app, provider);
+                let can_route = compute_can_route(app, provider, is_official);
+                let blocked = if is_proxy_mode && !can_route {
+                    if is_official {
+                        Some("OFFICIAL_BLOCKED_BY_PROXY".to_string())
+                    } else {
+                        Some("CANNOT_ROUTE".to_string())
+                    }
+                } else if mode.mode == "direct" && requires_routing {
+                    Some("REQUIRES_ROUTING".to_string())
+                } else {
+                    None
+                };
+                (
+                    None,
+                    None,
+                    !spec.additive && !requires_routing,
+                    blocked,
+                    mode.direct_provider_id.as_deref() == Some(provider.id.as_str()),
+                )
+            };
+
         let wire_protocol = if *app == AppType::Agy && !is_official {
             Some(
                 provider
@@ -168,18 +311,6 @@ pub async fn list_providers(
         let can_stack = spec.stack && can_route && !is_official;
         let requires_routing = !is_official && crate::tray::provider_needs_routing(app, provider);
 
-        let blocked_reason = if is_proxy_mode && !can_route {
-            if is_official {
-                Some("OFFICIAL_BLOCKED_BY_PROXY".to_string())
-            } else {
-                Some("CANNOT_ROUTE".to_string())
-            }
-        } else if mode.mode == "direct" && requires_routing {
-            Some("REQUIRES_ROUTING".to_string())
-        } else {
-            None
-        };
-
         let (in_stack, stack_published, unpublished_reason) =
             match stack_members.get(provider.id.as_str()) {
                 Some((published, reason)) => (true, *published, reason.map(str::to_string)),
@@ -191,16 +322,18 @@ pub async fn list_providers(
             label: provider.name.clone(),
             kind: kind.to_string(),
             email_masked,
+            account_key,
+            account_domain,
             wire_protocol,
             capabilities: ProviderCapabilities {
-                can_direct: !spec.additive && !requires_routing,
+                can_direct,
                 can_route,
                 can_stack,
                 requires_routing,
                 blocked_reason,
             },
             state: ProviderItemState {
-                is_direct_current: mode.direct_provider_id.as_deref() == Some(provider.id.as_str()),
+                is_direct_current,
                 is_route_target: mode.route_provider_id.as_deref() == Some(provider.id.as_str()),
                 in_stack,
                 stack_published,
@@ -264,7 +397,7 @@ pub async fn set_mode(
         ));
     }
 
-    let before = get_mode(state, app, rev)?;
+    let before = get_mode(state, None, app, rev).await?;
     if matches!(target_mode.as_str(), "route" | "stack") {
         let candidate_id = req
             .route_provider_id
@@ -311,7 +444,7 @@ pub async fn set_mode(
         return Err(map_controller_error(err, hosts.current_revision()));
     }
 
-    let after = get_mode(state, app, hosts.current_revision())?;
+    let after = get_mode(state, None, app, hosts.current_revision()).await?;
     hosts.emit(
         "mode.changed",
         json!({
@@ -347,6 +480,7 @@ pub async fn set_mode(
 pub async fn switch_direct(
     state: &AppState,
     agy_accounts: Option<std::sync::Arc<AgyAccountManager>>,
+    codebuddy_accounts: Option<std::sync::Arc<CodebuddyAccountManager>>,
     hosts: &HostCoordinator,
     prepare_timeout_ms: u64,
     app: &AppType,
@@ -360,6 +494,74 @@ pub async fn switch_direct(
             "provider_id must not be empty.",
             rev,
         ));
+    }
+
+    if *app == AppType::Codebuddy {
+        let target = state
+            .db
+            .get_provider_by_id(provider_id, app)
+            .map_err(|e| internal_logged("get_provider_by_id", &e.to_string(), rev))?
+            .ok_or_else(|| {
+                BridgeError::invalid_request(
+                    format!("Provider '{provider_id}' not found for app '{}'.", app.as_str()),
+                    rev,
+                )
+            })?;
+
+        let is_official = is_official_for_app(app, &target) || target.has_official_category();
+        if !is_official {
+            return Err(BridgeError::mode_conflict(
+                "Custom CodeBuddy models coexist in models.json and cannot be direct-switched. Switch an official account card instead.",
+                rev,
+            ));
+        }
+
+        let account_id = bound_official_account_id(app, &target).ok_or_else(|| {
+            BridgeError::invalid_request(
+                "This official CodeBuddy card is not bound to an account.",
+                rev,
+            )
+        })?;
+
+        let manager = codebuddy_accounts.ok_or_else(|| {
+            BridgeError::unavailable("CodeBuddy account manager is unavailable.", rev)
+        })?;
+
+        let from_provider_id = get_mode(state, Some(&manager), app, rev)
+            .await
+            .ok()
+            .and_then(|m| m.direct_provider_id);
+
+        let switch_id = hosts
+            .prepare_switch(
+                "codebuddy",
+                from_provider_id,
+                provider_id,
+                prepare_timeout_ms,
+                force,
+            )
+            .await?;
+
+        manager
+            .switch_to(&account_id)
+            .await
+            .map_err(|err| map_app_error(err, hosts.current_revision()))?;
+
+        let event = hosts.emit(
+            "switch.committed",
+            json!({
+                "switch_id": switch_id,
+                "app": "codebuddy",
+                "active_provider_id": provider_id,
+            }),
+        );
+
+        return Ok(SwitchResponse {
+            switch_id,
+            app: "codebuddy".to_string(),
+            active_provider_id: provider_id.to_string(),
+            revision: event.revision,
+        });
     }
 
     if app.spec().additive {
@@ -475,7 +677,7 @@ pub async fn set_route(
         ));
     }
 
-    let before = get_mode(state, app, rev)?;
+    let before = get_mode(state, None, app, rev).await?;
     let res = crate::mode::controller::set_route(state, app, provider_id)
         .await
         .map_err(|e| map_controller_error(e, hosts.current_revision()))?;
@@ -594,8 +796,11 @@ pub async fn set_stack_member(
 pub async fn get_quota(
     state: &AppState,
     agy_accounts: Option<&AgyAccountManager>,
+    codebuddy_accounts: Option<&CodebuddyAccountManager>,
     app: &AppType,
     provider_id: Option<&str>,
+    lang: Option<&str>,
+    force: bool,
     rev: u64,
 ) -> Result<QuotaResponse, BridgeError> {
     if *app == AppType::Agy {
@@ -620,6 +825,51 @@ pub async fn get_quota(
                         message: None,
                         revision: rev,
                     });
+                }
+            }
+        }
+    }
+
+    if *app == AppType::Codebuddy {
+        if let Some(manager) = codebuddy_accounts {
+            let target_account_id = match provider_id {
+                Some(pid) => state
+                    .db
+                    .get_provider_by_id(pid, app)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| bound_official_account_id(app, &p)),
+                None => manager
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|s| s.current_account_id),
+            };
+            if let Some(account_id) = target_account_id {
+                match manager.quota(&account_id, lang.unwrap_or("zh"), force).await {
+                    Ok(quota) => {
+                        let available = quota.success;
+                        let message = quota.error.as_deref().map(sanitize_bridge_text);
+                        let quota_json = serde_json::to_value(&quota).ok().map(sanitize_quota_json);
+                        return Ok(QuotaResponse {
+                            app: app.as_str().to_string(),
+                            provider_id: provider_id.map(str::to_string),
+                            available,
+                            quota: quota_json,
+                            message,
+                            revision: rev,
+                        });
+                    }
+                    Err(err) => {
+                        return Ok(QuotaResponse {
+                            app: app.as_str().to_string(),
+                            provider_id: provider_id.map(str::to_string),
+                            available: false,
+                            quota: None,
+                            message: Some(sanitize_bridge_text(&err.to_string())),
+                            revision: rev,
+                        });
+                    }
                 }
             }
         }
@@ -663,7 +913,7 @@ pub async fn get_proxy_status(
 
     let mut apps = Vec::with_capacity(app_entries.len());
     for (app, is_taken_over) in app_entries {
-        let mode_view = get_mode(state, &app, rev).ok();
+        let mode_view = get_mode(state, None, &app, rev).await.ok();
         apps.push(ProxyAppStatus {
             app: app.as_str().to_string(),
             takeover: is_taken_over,

@@ -15,6 +15,7 @@ pub use types::{
 
 use crate::error::AppError;
 use crate::services::agy_account::AgyAccountManager;
+use crate::services::codebuddy_account::CodebuddyAccountManager;
 use crate::store::AppState;
 use chrono::Utc;
 use discovery::{default_discovery_path, generate_token, remove_discovery_file, write_discovery_file};
@@ -58,6 +59,7 @@ struct RunningBridge {
 pub struct BridgeService {
     app_state: AppState,
     agy_accounts: Option<Arc<AgyAccountManager>>,
+    codebuddy_accounts: Option<Arc<CodebuddyAccountManager>>,
     discovery_path: PathBuf,
     dsh_home: Option<PathBuf>,
     write_lock: Arc<Mutex<()>>,
@@ -67,10 +69,15 @@ pub struct BridgeService {
 }
 
 impl BridgeService {
-    pub fn new(app_state: AppState, agy_accounts: Option<Arc<AgyAccountManager>>) -> Self {
+    pub fn new(
+        app_state: AppState,
+        agy_accounts: Option<Arc<AgyAccountManager>>,
+        codebuddy_accounts: Option<Arc<CodebuddyAccountManager>>,
+    ) -> Self {
         Self {
             app_state,
             agy_accounts,
+            codebuddy_accounts,
             discovery_path: default_discovery_path(),
             dsh_home: None,
             write_lock: Arc::new(Mutex::new(())),
@@ -160,6 +167,7 @@ impl BridgeService {
         let app_ctx = BridgeAppContext {
             app_state: self.app_state.clone(),
             agy_accounts: self.agy_accounts.clone(),
+            codebuddy_accounts: self.codebuddy_accounts.clone(),
             dsh_home: self.dsh_home.clone(),
             hosts: Arc::clone(&hosts),
             write_lock: Arc::clone(&self.write_lock),
@@ -296,6 +304,13 @@ impl BridgeService {
             }
         } else {
             *self.last_config.lock().await = prev_config;
+        }
+    }
+
+    pub async fn emit_external_event(&self, event: &'static str, data: serde_json::Value) {
+        let guard = self.running.lock().await;
+        if let Some(instance) = guard.as_ref() {
+            instance.hosts.emit(event, data);
         }
     }
 

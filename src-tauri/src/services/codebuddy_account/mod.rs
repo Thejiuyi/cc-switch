@@ -317,6 +317,21 @@ impl CodebuddyAccountManager {
         Self::with_dirs(data_dir, default_auth_dir(), None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_dirs(data_dir: PathBuf, auth_dir: PathBuf, config_dir: Option<PathBuf>) -> Self {
+        let path = data_dir.join(STORE_FILENAME);
+        let store = crate::config::load_json_or_set_aside(&path, "CodebuddyAccount");
+        Self {
+            data_dir,
+            auth_dir,
+            config_dir,
+            store: Mutex::new(store),
+            pending: Mutex::new(HashMap::new()),
+            quota_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(not(test))]
     fn with_dirs(data_dir: PathBuf, auth_dir: PathBuf, config_dir: Option<PathBuf>) -> Self {
         let path = data_dir.join(STORE_FILENAME);
         let store = crate::config::load_json_or_set_aside(&path, "CodebuddyAccount");

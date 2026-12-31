@@ -1223,11 +1223,29 @@ pub fn run() {
                 app.manage(commands::AgyAccountState(Arc::new(manager)));
             }
 
+            // CodeBuddy 官方账号（授权中心收录、切 CodeBuddy 的全局登录）
+            {
+                use crate::services::codebuddy_account::CodebuddyAccountManager;
+                let manager = Arc::new(CodebuddyAccountManager::new(
+                    crate::config::get_app_config_dir(),
+                ));
+                app.manage(commands::CodebuddyAccountState(manager.clone()));
+                // 上次退出时终端登录还没登完：删掉 CC Switch 写的登出标记，恢复原来的登录
+                tauri::async_runtime::spawn(async move {
+                    match manager.recover_stale_marker().await {
+                        Ok(true) => log::info!("[CodebuddyAccount] 已恢复上次未完成登录前的登录"),
+                        Ok(false) => {}
+                        Err(error) => log::warn!("[CodebuddyAccount] 恢复上次登录前的登出标记失败: {error}"),
+                    }
+                });
+            }
+
             // Local Bridge API v1 (opt-in, disabled by default, binds 127.0.0.1:0)
             {
                 let bridge = Arc::new(crate::bridge::BridgeService::new(
                     app.state::<AppState>().inner().clone(),
                     Some(app.state::<commands::AgyAccountState>().0.clone()),
+                    Some(app.state::<commands::CodebuddyAccountState>().0.clone()),
                 ));
                 app.manage(commands::BridgeServiceState(Arc::clone(&bridge)));
                 let cfg = crate::settings::get_local_bridge_config();
@@ -1253,22 +1271,6 @@ pub fn run() {
                 let manager =
                     GrokBuildDesktopAccountManager::new(crate::config::get_app_config_dir());
                 app.manage(commands::GrokBuildDesktopAccountState(Arc::new(manager)));
-            }
-            // CodeBuddy 官方账号（授权中心收录、切 CodeBuddy 的全局登录）
-            {
-                use crate::services::codebuddy_account::CodebuddyAccountManager;
-                let manager = Arc::new(CodebuddyAccountManager::new(
-                    crate::config::get_app_config_dir(),
-                ));
-                app.manage(commands::CodebuddyAccountState(manager.clone()));
-                // 上次退出时终端登录还没登完：删掉 CC Switch 写的登出标记，恢复原来的登录
-                tauri::async_runtime::spawn(async move {
-                    match manager.recover_stale_marker().await {
-                        Ok(true) => log::info!("[CodebuddyAccount] 已恢复上次未完成登录前的登录"),
-                        Ok(false) => {}
-                        Err(error) => log::warn!("[CodebuddyAccount] 恢复上次登录前的登出标记失败: {error}"),
-                    }
-                });
             }
 
             // Step Code 官方账号（Step Plan 云端轮询 OAuth、多账号快照切换与额度）

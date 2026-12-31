@@ -359,6 +359,10 @@ pub struct ProviderItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email_masked: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wire_protocol: Option<String>,
     pub capabilities: ProviderCapabilities,
     pub state: ProviderItemState,
@@ -445,6 +449,10 @@ pub struct StackMemberResponse {
 pub struct QuotaRequest {
     #[serde(default)]
     pub provider_id: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

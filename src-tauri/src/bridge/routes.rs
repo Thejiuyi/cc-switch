@@ -12,6 +12,7 @@ use crate::dsh_plugins::{
     self, DshAlignRequest, DshIsolationError, DshPluginSyncRequest, DshProfileActionRequest,
 };
 use crate::services::agy_account::AgyAccountManager;
+use crate::services::codebuddy_account::CodebuddyAccountManager;
 use crate::store::AppState;
 use axum::{
     body::Bytes,
@@ -38,6 +39,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 pub struct BridgeAppContext {
     pub app_state: AppState,
     pub agy_accounts: Option<Arc<AgyAccountManager>>,
+    pub codebuddy_accounts: Option<Arc<CodebuddyAccountManager>>,
     pub dsh_home: Option<PathBuf>,
     pub hosts: Arc<HostCoordinator>,
     pub write_lock: Arc<Mutex<()>>,
@@ -359,7 +361,14 @@ async fn handle_list_providers(
     ctx.check_scope(BridgeScope::Read)?;
     let rev = ctx.revision();
     let app = providers::parse_app(&app_raw, rev)?;
-    let res = providers::list_providers(&ctx.app_state, ctx.agy_accounts.as_deref(), &app, rev).await?;
+    let res = providers::list_providers(
+        &ctx.app_state,
+        ctx.agy_accounts.as_deref(),
+        ctx.codebuddy_accounts.as_deref(),
+        &app,
+        rev,
+    )
+    .await?;
     Ok(Json(res))
 }
 
@@ -370,7 +379,13 @@ async fn handle_get_mode(
     ctx.check_scope(BridgeScope::Read)?;
     let rev = ctx.revision();
     let app = providers::parse_app(&app_raw, rev)?;
-    let res = providers::get_mode(&ctx.app_state, &app, rev)?;
+    let res = providers::get_mode(
+        &ctx.app_state,
+        ctx.codebuddy_accounts.as_deref(),
+        &app,
+        rev,
+    )
+    .await?;
     Ok(Json(res))
 }
 
@@ -407,6 +422,7 @@ async fn handle_switch(
     let res = providers::switch_direct(
         &ctx.app_state,
         ctx.agy_accounts.clone(),
+        ctx.codebuddy_accounts.clone(),
         &ctx.hosts,
         ctx.prepare_timeout_ms,
         &app,
@@ -474,8 +490,11 @@ async fn handle_quota(
     let res = providers::get_quota(
         &ctx.app_state,
         ctx.agy_accounts.as_deref(),
+        ctx.codebuddy_accounts.as_deref(),
         &app,
         req.provider_id.as_deref(),
+        req.lang.as_deref(),
+        req.force,
         rev,
     )
     .await?;

@@ -197,6 +197,7 @@ pub async fn codebuddy_account_switch_provider(
     provider_id: String,
     app_state: tauri::State<'_, AppState>,
     state: tauri::State<'_, CodebuddyAccountState>,
+    bridge_state: tauri::State<'_, crate::commands::BridgeServiceState>,
 ) -> Result<String, String> {
     let provider = app_state
         .db
@@ -209,6 +210,17 @@ pub async fn codebuddy_account_switch_provider(
         .switch_to(&account_id)
         .await
         .map_err(|e| e.to_string())?;
+    bridge_state
+        .0
+        .emit_external_event(
+            "switch.committed",
+            serde_json::json!({
+                "app": "codebuddy",
+                "active_provider_id": provider_id,
+                "source": "cc_switch_ui",
+            }),
+        )
+        .await;
     Ok(account_id)
 }
 

@@ -6,6 +6,7 @@ use super::BridgeService;
 use crate::app_config::AppType;
 use crate::database::Database;
 use crate::provider::Provider;
+use crate::services::codebuddy_account::{CodebuddyAccountManager, CREDENTIAL_FILENAME};
 use crate::store::AppState;
 use futures::StreamExt;
 use reqwest::{Client, StatusCode};
@@ -31,19 +32,30 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start(scopes: Vec<BridgeScope>) -> Self {
-        Self::start_inner(scopes, None).await
+        Self::start_inner(scopes, None, None).await
     }
 
     async fn start_with_dsh(scopes: Vec<BridgeScope>, dsh_home: PathBuf) -> Self {
-        Self::start_inner(scopes, Some(dsh_home)).await
+        Self::start_inner(scopes, Some(dsh_home), None).await
     }
 
-    async fn start_inner(scopes: Vec<BridgeScope>, dsh_home: Option<PathBuf>) -> Self {
+    async fn start_with_codebuddy(
+        scopes: Vec<BridgeScope>,
+        codebuddy: Arc<CodebuddyAccountManager>,
+    ) -> Self {
+        Self::start_inner(scopes, None, Some(codebuddy)).await
+    }
+
+    async fn start_inner(
+        scopes: Vec<BridgeScope>,
+        dsh_home: Option<PathBuf>,
+        codebuddy: Option<Arc<CodebuddyAccountManager>>,
+    ) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let discovery_path = tmp.path().join("bridge.json");
         let db = Arc::new(Database::memory().expect("in-memory db"));
         let state = AppState::new(db);
-        let mut bridge = BridgeService::new(state.clone(), None)
+        let mut bridge = BridgeService::new(state.clone(), None, codebuddy)
             .with_discovery_path(discovery_path.clone());
         if let Some(home) = dsh_home {
             bridge = bridge.with_dsh_home(home);
@@ -1538,5 +1550,280 @@ async fn round2_reconfigure_and_persist_rolls_back_on_error() {
         vec![BridgeScope::Read, BridgeScope::Switch],
         "previous scopes should be restored after rollback"
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn codebuddy_official_switch_list_and_additive_guards() {
+    let cb_tmp = tempfile::tempdir().expect("cb tempdir");
+    let data_dir = cb_tmp.path().join("data");
+    let auth_dir = cb_tmp.path().join("auth");
+    let config_dir = cb_tmp.path().join("config");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&auth_dir).expect("mkdir auth");
+    fs::create_dir_all(&config_dir).expect("mkdir config");
+
+    let future_exp = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let raw_u1 = json!({
+        "account": { "uid": "u1", "domain": "www.codebuddy.cn", "nickname": "Alice CN" },
+        "auth": {
+            "accessToken": "sk-secret-cb-token-u1",
+            "refreshToken": "rt-secret-cb-u1",
+            "domain": "www.codebuddy.cn",
+            "expiresAt": future_exp,
+            "refreshExpiresAt": future_exp
+        }
+    })
+    .to_string();
+    let raw_u2 = json!({
+        "account": { "uid": "u2", "domain": "www.codebuddy.ai", "nickname": "Bob INTL" },
+        "auth": {
+            "accessToken": "sk-secret-cb-token-u2",
+            "refreshToken": "rt-secret-cb-u2",
+            "domain": "www.codebuddy.ai",
+            "expiresAt": future_exp,
+            "refreshExpiresAt": future_exp
+        }
+    })
+    .to_string();
+
+    let store_json = json!({
+        "version": 1,
+        "accounts": {
+            "u1@www.codebuddy.cn": {
+                "uid": "u1",
+                "domain": "www.codebuddy.cn",
+                "nickname": "Alice CN",
+                "refresh_expires_at": future_exp,
+                "raw": raw_u1,
+                "authenticated_at": 1700000000
+            },
+            "u2@www.codebuddy.ai": {
+                "uid": "u2",
+                "domain": "www.codebuddy.ai",
+                "nickname": "Bob INTL",
+                "refresh_expires_at": future_exp,
+                "raw": raw_u2,
+                "authenticated_at": 1700000001
+            }
+        }
+    });
+    fs::write(
+        data_dir.join("codebuddy_accounts.json"),
+        serde_json::to_string(&store_json).expect("serialize store"),
+    )
+    .expect("write store");
+    fs::write(auth_dir.join(CREDENTIAL_FILENAME), &raw_u1).expect("write initial live auth");
+
+    let manager = Arc::new(CodebuddyAccountManager::with_dirs(
+        data_dir,
+        auth_dir.clone(),
+        Some(config_dir),
+    ));
+    let h = TestHarness::start_with_codebuddy(
+        vec![BridgeScope::Read, BridgeScope::Switch],
+        Arc::clone(&manager),
+    )
+    .await;
+
+    let card1_id = "codebuddy-official-acct-u1".to_string();
+    let card2_id = "codebuddy-official-acct-u2".to_string();
+    let custom_id = "codebuddy-custom-deepseek".to_string();
+
+    let mut card1 = Provider::with_id(card1_id.clone(), "Alice CN".into(), json!({}), None);
+    card1.category = Some("official".into());
+    card1.meta = Some(
+        serde_json::from_value(json!({
+            "authBinding": {
+                "source": "managed_account",
+                "authProvider": "codebuddy_oauth",
+                "accountId": "u1@www.codebuddy.cn"
+            }
+        }))
+        .expect("meta1"),
+    );
+
+    let mut card2 = Provider::with_id(card2_id.clone(), "Bob INTL".into(), json!({}), None);
+    card2.category = Some("official".into());
+    card2.meta = Some(
+        serde_json::from_value(json!({
+            "authBinding": {
+                "source": "managed_account",
+                "authProvider": "codebuddy_oauth",
+                "accountId": "u2@www.codebuddy.ai"
+            }
+        }))
+        .expect("meta2"),
+    );
+
+    let custom = Provider::with_id(
+        custom_id.clone(),
+        "DeepSeek Custom".into(),
+        json!({ "url": "https://api.deepseek.com/v1/chat/completions", "apiKey": "sk-custom-secret" }),
+        None,
+    );
+
+    h.state
+        .db
+        .save_provider(&AppType::Codebuddy, &card1)
+        .expect("save card1");
+    h.state
+        .db
+        .save_provider(&AppType::Codebuddy, &card2)
+        .expect("save card2");
+    h.state
+        .db
+        .save_provider(&AppType::Codebuddy, &custom)
+        .expect("save custom");
+
+    // 1. Mode reports additive with direct_provider_id pointing at active official card1.
+    let mode_resp: AppModeResponse = h
+        .client
+        .get(format!("{}/v1/apps/codebuddy/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("mode request")
+        .json()
+        .await
+        .expect("mode json");
+    assert_eq!(mode_resp.mode, "additive");
+    assert!(mode_resp.additive);
+    assert_eq!(mode_resp.direct_provider_id.as_deref(), Some(card1_id.as_str()));
+
+    // 2. Providers list marks card1 active, both official cards switchable, custom card non-switchable, and leaks no tokens.
+    let raw_providers = h
+        .client
+        .get(format!("{}/v1/apps/codebuddy/providers", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("providers request")
+        .text()
+        .await
+        .expect("providers text");
+    assert!(!raw_providers.contains("sk-secret-cb-token"));
+    assert!(!raw_providers.contains("rt-secret-cb-"));
+    assert!(!raw_providers.contains("sk-custom-secret"));
+
+    let list: ProvidersResponse = serde_json::from_str(&raw_providers).expect("providers json");
+    let p1 = list.providers.iter().find(|p| p.id == card1_id).expect("p1");
+    let p2 = list.providers.iter().find(|p| p.id == card2_id).expect("p2");
+    let pc = list.providers.iter().find(|p| p.id == custom_id).expect("pc");
+
+    assert!(p1.state.is_direct_current);
+    assert!(p1.capabilities.can_direct);
+    assert_eq!(p1.account_key.as_deref(), Some("u1@www.codebuddy.cn"));
+    assert_eq!(p1.account_domain.as_deref(), Some("www.codebuddy.cn"));
+
+    assert!(!p2.state.is_direct_current);
+    assert!(p2.capabilities.can_direct);
+    assert_eq!(p2.account_key.as_deref(), Some("u2@www.codebuddy.ai"));
+    assert_eq!(p2.account_domain.as_deref(), Some("www.codebuddy.ai"));
+
+    assert!(!pc.capabilities.can_direct);
+    assert!(!pc.state.is_direct_current);
+    assert_eq!(pc.account_key, None);
+
+    // 3. Switching a custom additive model card returns 409 MODE_CONFLICT.
+    let conflict_resp = h
+        .client
+        .post(format!("{}/v1/apps/codebuddy/switch", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "provider_id": custom_id, "force": false }))
+        .send()
+        .await
+        .expect("custom switch");
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    let conflict_body: Value = conflict_resp.json().await.expect("conflict json");
+    assert_eq!(conflict_body["error"]["code"], "MODE_CONFLICT");
+
+    // 4. Register host with SSE, switch to official card2, verify prepare -> committed and live auth updated.
+    let reg: HostRegisterResponse = h
+        .client
+        .post(format!("{}/v1/hosts/register", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({
+            "host_name": "paseo-test",
+            "host_version": "0.23.0",
+            "apps": ["codebuddy"],
+            "supports_prepare": true
+        }))
+        .send()
+        .await
+        .expect("register")
+        .json()
+        .await
+        .expect("register json");
+
+    let sse_resp = h
+        .client
+        .get(format!("{}/v1/events?host_id={}", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("sse open");
+    let mut stream = sse_resp.bytes_stream();
+    let mut buf = String::new();
+
+    let base_url = h.base_url.clone();
+    let token = h.token.clone();
+    let client = h.client.clone();
+    let card2_target = card2_id.clone();
+    let switch_task = tokio::spawn(async move {
+        client
+            .post(format!("{base_url}/v1/apps/codebuddy/switch"))
+            .bearer_auth(&token)
+            .json(&json!({ "provider_id": card2_target, "force": false }))
+            .send()
+            .await
+            .expect("switch card2")
+    });
+
+    let (_, prepare_data) =
+        read_next_sse_event(&mut stream, &mut buf, "switch.prepare", Duration::from_secs(2)).await;
+    assert_eq!(prepare_data["app"], "codebuddy");
+    let switch_id = prepare_data["switch_id"].as_str().expect("switch_id").to_string();
+
+    let ack_resp = h
+        .client
+        .post(format!("{}/v1/hosts/{}/ack", h.base_url, reg.host_id))
+        .bearer_auth(&h.token)
+        .json(&json!({ "switch_id": switch_id, "status": "ready", "active_sessions": 0 }))
+        .send()
+        .await
+        .expect("ack");
+    assert_eq!(ack_resp.status(), StatusCode::OK);
+
+    let switch_resp = switch_task.await.expect("switch join");
+    assert_eq!(switch_resp.status(), StatusCode::OK);
+    let switch_body: Value = switch_resp.json().await.expect("switch json");
+    assert_eq!(switch_body["active_provider_id"], card2_id);
+
+    let (_, committed_data) = read_next_sse_event(
+        &mut stream,
+        &mut buf,
+        "switch.committed",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(committed_data["app"], "codebuddy");
+    assert_eq!(committed_data["active_provider_id"], card2_id);
+
+    let live_text = fs::read_to_string(auth_dir.join(CREDENTIAL_FILENAME)).expect("read live auth");
+    assert!(live_text.contains("\"uid\":\"u2\"") || live_text.contains("\"uid\": \"u2\""));
+
+    let mode_after: AppModeResponse = h
+        .client
+        .get(format!("{}/v1/apps/codebuddy/mode", h.base_url))
+        .bearer_auth(&h.token)
+        .send()
+        .await
+        .expect("mode after")
+        .json()
+        .await
+        .expect("mode after json");
+    assert_eq!(mode_after.direct_provider_id.as_deref(), Some(card2_id.as_str()));
+
     h.stop().await;
 }
