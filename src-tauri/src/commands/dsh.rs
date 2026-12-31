@@ -31,3 +31,41 @@ pub fn dsh_account_login_poll(flow_id: String) -> Result<bool, String> {
 pub fn dsh_account_login_cancel(flow_id: String) {
     crate::services::dsh_account::cancel_login(&flow_id)
 }
+
+/// List DSH profiles with ownership, ACP capability, active marker, and divergence status.
+#[tauri::command]
+pub fn dsh_list_profiles() -> Result<crate::dsh_plugins::DshProfilesResponse, String> {
+    crate::dsh_plugins::list_profiles().map_err(|error| error.to_string())
+}
+
+/// Create or switch to a CLI-managed DSH profile (`desktop` is strictly read-only).
+#[tauri::command]
+pub fn dsh_manage_profile(
+    req: crate::dsh_plugins::DshProfileActionRequest,
+) -> Result<crate::dsh_plugins::DshProfilesResponse, String> {
+    crate::dsh_plugins::manage_profile(req).map_err(|error| error.to_string())
+}
+
+/// Align diverged provider definitions across CLI-managed DSH profiles (`desktop` is skipped).
+#[tauri::command]
+pub fn dsh_align_profiles(
+    req: crate::dsh_plugins::DshAlignRequest,
+) -> Result<crate::dsh_plugins::DshAlignResponse, String> {
+    crate::dsh_plugins::align_profiles(req).map_err(|error| error.to_string())
+}
+
+/// Compare plugins installed in read-only `desktop` against a CLI target profile (default `acp`).
+#[tauri::command(rename_all = "camelCase")]
+pub fn dsh_list_plugins(
+    target_profile: Option<String>,
+) -> Result<crate::dsh_plugins::DshPluginsListResponse, String> {
+    crate::dsh_plugins::list_plugins(target_profile.as_deref()).map_err(|error| error.to_string())
+}
+
+/// Sync allowlisted desktop plugins into a CLI-managed target profile.
+#[tauri::command]
+pub fn dsh_sync_plugins(
+    req: crate::dsh_plugins::DshPluginSyncRequest,
+) -> Result<crate::dsh_plugins::DshPluginSyncResponse, String> {
+    crate::dsh_plugins::sync_plugins(req).map_err(|error| error.to_string())
+}
