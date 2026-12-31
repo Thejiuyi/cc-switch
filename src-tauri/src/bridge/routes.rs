@@ -56,13 +56,101 @@ fn parse_json_body<T: DeserializeOwned>(body: &Bytes, rev: u64) -> Result<T, Bri
     })
 }
 
-fn scrub_dsh_message(msg: &str, dsh_home: &StdPath) -> String {
-    let raw_home = dsh_home.to_string_lossy();
-    let redacted = if !raw_home.is_empty() {
-        msg.replace(raw_home.as_ref(), "<dsh_home>")
+fn redact_path_variant(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+        if needle_chars.is_empty() {
+            return text.to_string();
+        }
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        let mut last = 0;
+        while i < chars.len() {
+            let mut matched = true;
+            let mut j = i;
+            let mut k = 0;
+            while k < needle_chars.len() {
+                if j >= chars.len() {
+                    matched = false;
+                    break;
+                }
+                for nc in chars[j].1.to_lowercase() {
+                    if k >= needle_chars.len() || nc != needle_chars[k] {
+                        matched = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !matched {
+                    break;
+                }
+                j += 1;
+            }
+            if matched && k == needle_chars.len() {
+                out.push_str(&text[last..chars[i].0]);
+                out.push_str(replacement);
+                last = if j < chars.len() { chars[j].0 } else { text.len() };
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        text.replace(needle, replacement)
+    }
+}
+
+fn push_path_variants(variants: &mut Vec<String>, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let base = if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.ends_with(':')) {
+        raw.to_string()
     } else {
-        msg.to_string()
+        trimmed.to_string()
     };
+    let stripped = if let Some(rest) = base.strip_prefix(r"\\?\UNC\") {
+        Some(format!(r"\\{rest}"))
+    } else if let Some(rest) = base.strip_prefix(r"\\?\") {
+        Some(rest.to_string())
+    } else if let Some(rest) = base.strip_prefix("//?/UNC/") {
+        Some(format!("//{rest}"))
+    } else {
+        base.strip_prefix("//?/").map(str::to_string)
+    };
+    for item in std::iter::once(base).chain(stripped) {
+        if !item.is_empty() {
+            let fwd = item.replace('\\', "/");
+            let bwd = item.replace('/', "\\");
+            variants.push(item);
+            variants.push(fwd);
+            variants.push(bwd);
+        }
+    }
+}
+
+fn scrub_dsh_message(msg: &str, dsh_home: &StdPath) -> String {
+    let mut variants = Vec::new();
+    push_path_variants(&mut variants, &dsh_home.to_string_lossy());
+    if let Ok(canon) = std::fs::canonicalize(dsh_home) {
+        push_path_variants(&mut variants, &canon.to_string_lossy());
+    }
+    variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    variants.dedup();
+    let mut redacted = msg.to_string();
+    for variant in &variants {
+        redacted = redact_path_variant(&redacted, variant, "<dsh_home>");
+    }
     providers::sanitize_bridge_text(&redacted)
 }
 
@@ -417,7 +505,10 @@ async fn handle_dsh_list_profiles(
     let home_for_task = dsh_home.clone();
     let res = tokio::task::spawn_blocking(move || dsh_plugins::list_profiles_in(&home_for_task))
         .await
-        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| {
+            log::error!("[bridge] DSH list_profiles task panicked or failed: {err}");
+            BridgeError::internal("Internal bridge error.", rev)
+        })?
         .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
     Ok(Json(json!({
         "profiles": res.profiles,
@@ -438,7 +529,7 @@ async fn handle_dsh_manage_profile(
         .write_lock
         .try_lock()
         .map_err(|_| BridgeError::switch_in_progress(rev))?;
-    let action = req.action.trim().to_string();
+    let action = req.action.trim().to_ascii_lowercase();
     let dsh_home = ctx.dsh_home();
     let home_for_task = dsh_home.clone();
     let (before_active, res) = tokio::task::spawn_blocking(move || {
@@ -449,7 +540,10 @@ async fn handle_dsh_manage_profile(
         Ok::<_, DshIsolationError>((before, updated))
     })
     .await
-    .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+    .map_err(|err| {
+        log::error!("[bridge] DSH manage_profile task panicked or failed: {err}");
+        BridgeError::internal("Internal bridge error.", rev)
+    })?
     .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
 
     let final_rev = if action == "switch" || before_active.as_deref() != Some(res.active_profile.as_str()) {
@@ -459,6 +553,16 @@ async fn handle_dsh_manage_profile(
                 json!({
                     "from_profile": before_active,
                     "to_profile": res.active_profile,
+                }),
+            )
+            .revision
+    } else if action == "create" {
+        ctx.hosts
+            .emit(
+                "config.changed",
+                json!({
+                    "app": "dsh",
+                    "action": "create_profile",
                 }),
             )
             .revision
@@ -480,7 +584,7 @@ async fn handle_dsh_align(
 ) -> Result<Json<Value>, BridgeError> {
     ctx.check_scope(BridgeScope::Switch)?;
     let rev = ctx.revision();
-    let req: DshAlignRequest = if body.is_empty() {
+    let req: DshAlignRequest = if body.iter().all(u8::is_ascii_whitespace) {
         DshAlignRequest::default()
     } else {
         parse_json_body(&body, rev)?
@@ -493,14 +597,31 @@ async fn handle_dsh_align(
     let home_for_task = dsh_home.clone();
     let res = tokio::task::spawn_blocking(move || dsh_plugins::align_profiles_in(&home_for_task, req))
         .await
-        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| {
+            log::error!("[bridge] DSH align_profiles task panicked or failed: {err}");
+            BridgeError::internal("Internal bridge error.", rev)
+        })?
         .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
+    let final_rev = if !res.dry_run && !res.updated_profiles.is_empty() {
+        ctx.hosts
+            .emit(
+                "config.changed",
+                json!({
+                    "app": "dsh",
+                    "action": "align_profiles",
+                    "updated_profiles": res.updated_profiles,
+                }),
+            )
+            .revision
+    } else {
+        ctx.revision()
+    };
     Ok(Json(json!({
         "dry_run": res.dry_run,
         "aligned_providers": res.aligned_providers,
         "updated_profiles": res.updated_profiles,
         "skipped_read_only": res.skipped_read_only,
-        "revision": ctx.revision(),
+        "revision": final_rev,
     })))
 }
 
@@ -515,7 +636,10 @@ async fn handle_dsh_list_plugins(
     let home_for_task = dsh_home.clone();
     let res = tokio::task::spawn_blocking(move || dsh_plugins::list_plugins_in(&home_for_task, &target))
         .await
-        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| {
+            log::error!("[bridge] DSH list_plugins task panicked or failed: {err}");
+            BridgeError::internal("Internal bridge error.", rev)
+        })?
         .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
     Ok(Json(json!({
         "source_profile": res.source_profile,
@@ -540,21 +664,27 @@ async fn handle_dsh_sync_plugins(
     let home_for_task = dsh_home.clone();
     let res = tokio::task::spawn_blocking(move || dsh_plugins::sync_plugins_in(&home_for_task, req))
         .await
-        .map_err(|_| BridgeError::internal("Internal bridge error.", rev))?
+        .map_err(|err| {
+            log::error!("[bridge] DSH sync_plugins task panicked or failed: {err}");
+            BridgeError::internal("Internal bridge error.", rev)
+        })?
         .map_err(|err| map_dsh_error(err, &dsh_home, rev))?;
 
-    let final_rev = ctx
-        .hosts
-        .emit(
-            "dsh.plugins_changed",
-            json!({
-                "profile": res.profile,
-                "added": res.added,
-                "removed": res.removed,
-                "skipped": res.skipped,
-            }),
-        )
-        .revision;
+    let final_rev = if res.added.is_empty() && res.removed.is_empty() {
+        ctx.revision()
+    } else {
+        ctx.hosts
+            .emit(
+                "dsh.plugins_changed",
+                json!({
+                    "profile": res.profile,
+                    "added": res.added,
+                    "removed": res.removed,
+                    "skipped": res.skipped,
+                }),
+            )
+            .revision
+    };
 
     Ok(Json(json!({
         "profile": res.profile,

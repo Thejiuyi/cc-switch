@@ -223,7 +223,6 @@ impl BridgeError {
         Self::new(StatusCode::CONFLICT, "HOST_BUSY", message, true, revision)
     }
 
-    #[allow(dead_code)]
     pub fn profile_diverged(message: impl Into<String>, revision: u64) -> Self {
         Self::new(StatusCode::CONFLICT, "PROFILE_DIVERGED", message, false, revision)
     }
@@ -243,7 +242,6 @@ impl BridgeError {
         )
     }
 
-    #[allow(dead_code)]
     pub fn disallowed_plugin(message: impl Into<String>, revision: u64) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -254,7 +252,6 @@ impl BridgeError {
         )
     }
 
-    #[allow(dead_code)]
     pub fn read_only_profile(message: impl Into<String>, revision: u64) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,

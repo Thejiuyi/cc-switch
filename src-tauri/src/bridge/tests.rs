@@ -1065,6 +1065,19 @@ async fn dsh_endpoints_enforce_scopes_isolation_and_emit_events() {
         .unwrap()
         .iter()
         .any(|p| p["name"] == "worker-1"));
+    assert!(
+        created["revision"].as_u64().unwrap() > profiles["revision"].as_u64().unwrap(),
+        "create_profile should bump revision"
+    );
+    let (_, create_evt) = read_next_sse_event(
+        &mut sse_stream,
+        &mut sse_buf,
+        "config.changed",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(create_evt["app"], "dsh");
+    assert_eq!(create_evt["action"], "create_profile");
 
     let switched: Value = h
         .client
@@ -1109,10 +1122,46 @@ async fn dsh_endpoints_enforce_scopes_isolation_and_emit_events() {
         .unwrap()
         .iter()
         .any(|v| v == "acp"));
+    assert!(
+        aligned["revision"].as_u64().unwrap() > switched["revision"].as_u64().unwrap(),
+        "align_profiles with updates should bump revision"
+    );
+    let (_, align_evt) = read_next_sse_event(
+        &mut sse_stream,
+        &mut sse_buf,
+        "config.changed",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(align_evt["app"], "dsh");
+    assert_eq!(align_evt["action"], "align_profiles");
+    assert!(align_evt["updated_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "acp"));
     assert_eq!(
         fs::read_to_string(root.join("profiles/desktop/cordis.patch.yml")).unwrap(),
         desktop_patch
     );
+
+    // Whitespace-only body to POST /v1/dsh/align succeeds cleanly.
+    let ws_align: Value = h
+        .client
+        .post(format!("{}/v1/dsh/align", h.base_url))
+        .bearer_auth(&h.token)
+        .header("content-type", "application/json")
+        .body("   \n")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_align["updated_profiles"], json!([]));
+    assert_eq!(ws_align["revision"], aligned["revision"]);
 
     // GET /v1/dsh/plugins classifies ui_only_excluded and syncable.
     let plugins: Value = h
@@ -1177,6 +1226,38 @@ async fn dsh_endpoints_enforce_scopes_isolation_and_emit_events() {
     assert_eq!(
         fs::read(root.join("profiles/desktop/package.json")).unwrap(),
         desktop_pkg_bytes
+    );
+
+    // No-op sync emits no dsh.plugins_changed event and keeps revision unchanged.
+    let noop_sync: Value = h
+        .client
+        .post(format!("{}/v1/dsh/plugins/sync", h.base_url))
+        .bearer_auth(&h.token)
+        .json(&json!({ "target_profile": "acp", "plugin_ids": ["billion-context"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(noop_sync["added"], json!([]));
+    assert_eq!(noop_sync["removed"], json!([]));
+    assert_eq!(noop_sync["revision"], good_sync["revision"]);
+    let extra_event = tokio::time::timeout(Duration::from_millis(250), async {
+        read_next_sse_event(
+            &mut sse_stream,
+            &mut sse_buf,
+            "dsh.plugins_changed",
+            Duration::from_secs(2),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        extra_event.is_err(),
+        "no-op plugin sync must not emit dsh.plugins_changed"
     );
 
     drop(sse_stream);
