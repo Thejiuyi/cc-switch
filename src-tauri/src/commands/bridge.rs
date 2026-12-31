@@ -12,20 +12,15 @@ pub fn get_local_bridge_config() -> BridgeConfig {
 #[tauri::command]
 pub async fn set_local_bridge_config(
     bridge_state: State<'_, BridgeServiceState>,
-    mut config: BridgeConfig,
+    config: BridgeConfig,
 ) -> Result<BridgeStatus, String> {
-    config.validate_and_normalize().map_err(|e| e.to_string())?;
-    let previous = crate::settings::get_local_bridge_config();
-    let status = bridge_state
+    bridge_state
         .0
-        .reconfigure(config.clone())
+        .reconfigure_and_persist(config, |cfg| {
+            crate::settings::set_local_bridge_config(cfg.clone())
+        })
         .await
-        .map_err(|e| e.to_string())?;
-    if let Err(err) = crate::settings::set_local_bridge_config(config) {
-        let _ = bridge_state.0.reconfigure(previous).await;
-        return Err(err.to_string());
-    }
-    Ok(status)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

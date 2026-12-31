@@ -1340,3 +1340,122 @@ async fn smoke_bridge_script_passes_against_live_rust_bridge() {
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn round2_sanitize_bridge_text_and_error_classification() {
+    let cases = [
+        ("token sk-proj-abc123XYZ done", "sk-proj-abc123XYZ"),
+        ("key=xai-secret987654321", "xai-secret987654321"),
+        ("ghp_1234567890abcdef", "ghp_1234567890abcdef"),
+        ("gho_secretTokenHere", "gho_secretTokenHere"),
+        ("ghu_userTokenHere", "ghu_userTokenHere"),
+        ("github_pat_11ABCDEF_xyz", "github_pat_11ABCDEF_xyz"),
+        ("AIzaSyFakeKeyValue12345", "AIzaSyFakeKeyValue12345"),
+        ("ya29.fakeOAuthAccessToken", "ya29.fakeOAuthAccessToken"),
+        ("1//0gFakeRefreshToken", "1//0gFakeRefreshToken"),
+        ("authorization: bearer super-secret-jwt", "super-secret-jwt"),
+        ("authorization: basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+    ];
+    for (input, secret) in cases {
+        let out = super::providers::sanitize_bridge_text(input);
+        assert!(
+            !out.contains(secret),
+            "secret '{secret}' leaked from '{input}' -> '{out}'"
+        );
+        assert!(out.contains("[REDACTED]"), "missing [REDACTED] for '{input}' -> '{out}'");
+    }
+
+    let remove_err = super::providers::map_controller_error(
+        "默认供应商不能移除，请先把别的供应商设为默认 (The default provider cannot be removed; set another provider as the default first)".to_string(),
+        42,
+    );
+    assert_eq!(remove_err.status, StatusCode::CONFLICT);
+    assert_eq!(remove_err.code, "MODE_CONFLICT");
+
+    let proto_err = super::providers::map_controller_error(
+        "\"foo\" speaks a different protocol from the default provider \"bar\" and cannot join the aggregation".to_string(),
+        42,
+    );
+    assert_eq!(proto_err.status, StatusCode::CONFLICT);
+    assert_eq!(proto_err.code, "MODE_CONFLICT");
+
+    let unsupported_err = super::providers::map_controller_error(
+        "gemini does not support aggregated models".to_string(),
+        42,
+    );
+    assert_eq!(unsupported_err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(unsupported_err.code, "INVALID_REQUEST");
+}
+
+#[tokio::test]
+async fn round2_prepare_guard_cleans_up_on_cancel() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    let hosts = h.bridge.hosts().await.expect("hosts");
+    let reg = hosts
+        .register(
+            super::types::HostRegisterRequest {
+                host_name: "cancel-test".to_string(),
+                host_version: None,
+                apps: vec!["claude".to_string()],
+                supports_prepare: true,
+            },
+            true,
+        )
+        .expect("register");
+    let (_replay, _gap, _rx, _guard) = hosts.subscribe(Some(reg.host_id), None);
+
+    let hosts_wait = Arc::clone(&hosts);
+    let task = tokio::spawn(async move {
+        let _ = hosts_wait
+            .prepare_switch("claude", Some("a".into()), "b", 2500, false)
+            .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while hosts.pending_prepare_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending_prepare never registered");
+
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        hosts.pending_prepare_count(),
+        0,
+        "PendingPrepareGuard leaked entry after task cancellation"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn round2_reconfigure_and_persist_rolls_back_on_error() {
+    let h = TestHarness::start(vec![BridgeScope::Read, BridgeScope::Switch]).await;
+    let before = h.bridge.status().await;
+    assert!(before.running);
+    assert_eq!(before.scopes, vec![BridgeScope::Read, BridgeScope::Switch]);
+
+    let next_cfg = BridgeConfig {
+        enabled: true,
+        scopes: vec![BridgeScope::Read],
+        prepare_timeout_ms: 2500,
+    };
+    let err = h
+        .bridge
+        .reconfigure_and_persist(next_cfg, |_| {
+            Err(crate::error::AppError::Config("simulated persist failure".into()))
+        })
+        .await
+        .expect_err("expected persist failure");
+    assert!(err.to_string().contains("simulated persist failure"));
+
+    let after = h.bridge.status().await;
+    assert!(after.running, "bridge should remain running after rollback");
+    assert_eq!(
+        after.scopes,
+        vec![BridgeScope::Read, BridgeScope::Switch],
+        "previous scopes should be restored after rollback"
+    );
+    h.stop().await;
+}

@@ -246,13 +246,56 @@ impl BridgeService {
     pub async fn reconfigure(&self, mut config: BridgeConfig) -> Result<BridgeStatus, AppError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         config.validate_and_normalize()?;
+        self.reconfigure_locked(config).await
+    }
+
+    pub async fn reconfigure_and_persist<F>(
+        &self,
+        mut config: BridgeConfig,
+        persist: F,
+    ) -> Result<BridgeStatus, AppError>
+    where
+        F: FnOnce(&BridgeConfig) -> Result<(), AppError>,
+    {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        config.validate_and_normalize()?;
+        let prev_config = self.last_config.lock().await.clone();
+        let was_running = self.running.lock().await.is_some();
+        let status = self.reconfigure_locked(config.clone()).await?;
+        if let Err(err) = persist(&config) {
+            self.restore_locked(prev_config, was_running).await;
+            return Err(err);
+        }
+        Ok(status)
+    }
+
+    async fn reconfigure_locked(&self, config: BridgeConfig) -> Result<BridgeStatus, AppError> {
+        let prev_config = self.last_config.lock().await.clone();
+        let was_running = self.running.lock().await.is_some();
         self.stop_locked().await;
         if config.enabled {
-            let status = self.start_locked(config).await?;
-            Ok(status)
+            match self.start_locked(config).await {
+                Ok(status) => Ok(status),
+                Err(err) => {
+                    self.restore_locked(prev_config, was_running).await;
+                    Err(err)
+                }
+            }
         } else {
             *self.last_config.lock().await = config;
             Ok(self.status().await)
+        }
+    }
+
+    async fn restore_locked(&self, prev_config: BridgeConfig, was_running: bool) {
+        self.stop_locked().await;
+        if was_running && prev_config.enabled {
+            if let Err(err) = self.start_locked(prev_config.clone()).await {
+                log::warn!("[LocalBridge] failed to restore previous bridge config: {err}");
+                *self.last_config.lock().await = prev_config;
+            }
+        } else {
+            *self.last_config.lock().await = prev_config;
         }
     }
 

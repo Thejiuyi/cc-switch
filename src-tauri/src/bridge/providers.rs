@@ -51,7 +51,7 @@ pub fn get_mode(state: &AppState, app: &AppType, rev: u64) -> Result<AppModeResp
     }
     if spec.route_mode {
         let view = crate::mode::controller::app_mode_view(state, app)
-            .map_err(|e| BridgeError::internal(e, rev))?;
+            .map_err(|e| internal_logged("app_mode_view", &e, rev))?;
         return Ok(AppModeResponse {
             app: app.as_str().to_string(),
             mode: view.mode.to_string(),
@@ -93,7 +93,7 @@ pub async fn list_providers(
     let rows = state
         .db
         .get_provider_rows(app)
-        .map_err(|e| BridgeError::internal(e.to_string(), rev))?
+        .map_err(|e| internal_logged("get_provider_rows", &e.to_string(), rev))?
         .readable;
 
     let stack_view = if spec.stack && mode.mode == "stack" {
@@ -193,7 +193,7 @@ pub async fn list_providers(
             email_masked,
             wire_protocol,
             capabilities: ProviderCapabilities {
-                can_direct: true,
+                can_direct: !spec.additive && !requires_routing,
                 can_route,
                 can_stack,
                 requires_routing,
@@ -486,7 +486,7 @@ pub async fn set_route(
         RouteSwitchKind::Stack => "stack",
     };
 
-    let event = hosts.emit(
+    hosts.emit(
         "route.changed",
         json!({
             "app": app.as_str(),
@@ -510,7 +510,7 @@ pub async fn set_route(
         kind: kind.to_string(),
         route_provider_id: provider_id.to_string(),
         client_config_changed: res.client_config_changed,
-        revision: event.revision,
+        revision: hosts.current_revision(),
     })
 }
 
@@ -529,7 +529,7 @@ pub async fn get_stack(
         .await
         .map_err(|e| map_controller_error(e, rev))?;
     let mut val = serde_json::to_value(view)
-        .map_err(|e| BridgeError::internal(format!("Failed to serialize stack view: {e}"), rev))?;
+        .map_err(|e| internal_logged("serialize stack view", &e.to_string(), rev))?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("app".to_string(), json!(app.as_str()));
         obj.insert("revision".to_string(), json!(rev));
@@ -566,7 +566,7 @@ pub async fn set_stack_member(
         .map(|sv| sv.members.into_iter().map(|m| m.provider_id).collect())
         .unwrap_or_default();
 
-    let event = hosts.emit(
+    hosts.emit(
         "stack.changed",
         json!({
             "app": app.as_str(),
@@ -587,7 +587,7 @@ pub async fn set_stack_member(
         provider_id: provider_id.to_string(),
         enabled: req.enabled,
         notice: notice.map(str::to_string),
-        revision: event.revision,
+        revision: hosts.current_revision(),
     })
 }
 
@@ -643,12 +643,12 @@ pub async fn get_proxy_status(
         .proxy_service
         .get_status()
         .await
-        .map_err(|e| BridgeError::internal(e, rev))?;
+        .map_err(|e| internal_logged("proxy get_status", &e, rev))?;
     let takeover = state
         .proxy_service
         .get_takeover_status()
         .await
-        .map_err(|e| BridgeError::internal(e, rev))?;
+        .map_err(|e| internal_logged("proxy get_takeover_status", &e, rev))?;
 
     let listen_url = status.running.then(|| format_listen_url(&status));
 
@@ -717,12 +717,60 @@ fn sanitize_quota_json(mut val: serde_json::Value) -> serde_json::Value {
 
 pub(crate) fn sanitize_bridge_text(raw: &str) -> String {
     let mut scrubbed = crate::error_for_log(raw);
-    for marker in ["Bearer ", "sk-ant-", "sk-proj-", "AIza", "ya29.", "1//"] {
-        if let Some(idx) = scrubbed.find(marker) {
-            let prefix = &scrubbed[..idx];
-            scrubbed = format!("{prefix}[REDACTED]");
+    const AUTH_MARKERS: &[&str] = &["bearer ", "basic "];
+    const KEY_MARKERS: &[&str] = &[
+        "github_pat_",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "xai-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "aiza",
+        "ya29.",
+        "1//",
+    ];
+
+    for _ in 0..16 {
+        let lower = scrubbed.to_ascii_lowercase();
+        let mut earliest: Option<(usize, usize, bool)> = None;
+        for marker in AUTH_MARKERS {
+            if let Some(idx) = lower.find(marker) {
+                if earliest.is_none_or(|(best, _, _)| idx < best) {
+                    earliest = Some((idx, marker.len(), true));
+                }
+            }
         }
+        for marker in KEY_MARKERS {
+            if let Some(idx) = lower.find(marker) {
+                if earliest.is_none_or(|(best, _, _)| idx < best) {
+                    earliest = Some((idx, marker.len(), false));
+                }
+            }
+        }
+        let Some((idx, marker_len, is_auth_header)) = earliest else {
+            break;
+        };
+        let mut end = idx + marker_len;
+        let bytes = scrubbed.as_bytes();
+        if is_auth_header {
+            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+        }
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(
+                bytes[end],
+                b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'\r' | b'\n'
+            )
+        {
+            end += 1;
+        }
+        scrubbed.replace_range(idx..end, "[REDACTED]");
     }
+
     if scrubbed.chars().count() > 300 {
         scrubbed = scrubbed.chars().take(300).collect::<String>() + "...";
     }
@@ -749,10 +797,15 @@ fn map_app_error(err: crate::error::AppError, rev: u64) -> BridgeError {
     map_controller_error(err.to_string(), rev)
 }
 
-fn map_controller_error(msg: String, rev: u64) -> BridgeError {
+pub(crate) fn map_controller_error(msg: String, rev: u64) -> BridgeError {
     let clean = sanitize_bridge_text(&msg);
     let lower = clean.to_ascii_lowercase();
-    if lower.contains("mode_conflict") {
+    if lower.contains("mode_conflict")
+        || lower.contains("cannot be removed")
+        || lower.contains("默认供应商不能移除")
+        || lower.contains("speaks a different protocol")
+        || lower.contains("协议和默认供应商不同")
+    {
         return BridgeError::mode_conflict(clean, rev);
     }
     if lower.contains("official_blocked_by_proxy")
@@ -770,7 +823,7 @@ fn map_controller_error(msg: String, rev: u64) -> BridgeError {
         return BridgeError::invalid_request(clean, rev);
     }
     if lower.contains("does not support") || lower.contains("不支持") {
-        return BridgeError::mode_conflict(clean, rev);
+        return BridgeError::invalid_request(clean, rev);
     }
     internal_logged("controller", &clean, rev)
 }
